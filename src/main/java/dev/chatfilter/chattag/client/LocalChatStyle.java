@@ -2,6 +2,7 @@ package dev.chatfilter.chattag.client;
 
 import com.mojang.authlib.GameProfile;
 import dev.chatfilter.chattag.core.OutboundText;
+import dev.chatfilter.chattag.core.FormatCodes;
 import net.minecraft.network.chat.ChatType;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MessageSignature;
@@ -43,7 +44,7 @@ public final class LocalChatStyle {
         expire(now);
         String text = packet.message();
         MessageSignature signature = packet.signature();
-        String styleSource = raw != null && raw.indexOf('§') >= 0 && !text.isEmpty()
+        String styleSource = raw != null && FormatCodes.hasFormatting(raw) && !text.isEmpty()
                 && OutboundText.chat(raw).equals(text) ? raw : null;
         // Retain even plain/rewritten sends and already-used entries as ambiguity evidence.
         for (Pending entry : pending) {

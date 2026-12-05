@@ -31,7 +31,10 @@ public final class ClientConfigStore {
     private static final int LEGACY_VERSION = 1;
     private static final int WORD_LIST_VERSION = 2;
     private static final int SERVER_FORMAT_VERSION = 3;
-    private static final int VERSION = 4;
+    private static final int NAME_MATCH_VERSION = 4;
+    private static final int LOOSE_SELF_VERSION = 5;
+    private static final int AUTO_LAYOUT_VERSION = 6;
+    private static final int VERSION = 7;
     private final Path path;
     private volatile Settings settings = Settings.defaults();
     private byte[] baseline;
@@ -64,6 +67,7 @@ public final class ClientConfigStore {
             Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             baseline = bytes;
             settings = next;
+            ChatPresenter.clearInspectionAfterSave();
         } finally {
             Files.deleteIfExists(temp);
         }
@@ -86,7 +90,10 @@ public final class ClientConfigStore {
             JsonElement version = data.isJsonObject() ? data.getAsJsonObject().get("version") : null;
             boolean legacy = new JsonPrimitive(LEGACY_VERSION).equals(version);
             boolean current = new JsonPrimitive(VERSION).equals(version);
-            boolean hasServerFormats = current || new JsonPrimitive(SERVER_FORMAT_VERSION).equals(version);
+            boolean hasAutoLayout = current || new JsonPrimitive(AUTO_LAYOUT_VERSION).equals(version);
+            boolean v5 = new JsonPrimitive(LOOSE_SELF_VERSION).equals(version);
+            boolean hasNameMatches = hasAutoLayout || v5 || new JsonPrimitive(NAME_MATCH_VERSION).equals(version);
+            boolean hasServerFormats = hasNameMatches || new JsonPrimitive(SERVER_FORMAT_VERSION).equals(version);
             if (reader.peek() != JsonToken.END_DOCUMENT
                     || (!legacy && !hasServerFormats && !new JsonPrimitive(WORD_LIST_VERSION).equals(version))) {
                 throw new IOException("Unsupported configuration version or trailing data");
@@ -109,23 +116,41 @@ public final class ClientConfigStore {
             }
             var tags = new ArrayList<Settings.Tag>();
             for (JsonElement element : root.getAsJsonArray("tags")) {
-                JsonObject t = current ? fields(element, "account", "prefix", "suffix", "nameColor")
+                JsonObject t = hasNameMatches ? fields(element, "account", "prefix", "suffix", "nameColor")
                         : fields(element, "account", "prefix", "suffix");
                 tags.add(new Settings.Tag(text(t, "account"), text(t, "prefix"), text(t, "suffix"),
-                        current ? text(t, "nameColor") : ""));
+                        hasNameMatches ? text(t, "nameColor") : ""));
             }
             var formats = new ArrayList<ServerChatFormat>();
             if (hasServerFormats) {
                 for (JsonElement element : root.getAsJsonArray("serverFormats")) {
-                    if (current && element.isJsonObject() && element.getAsJsonObject().size() != 3) {
-                        JsonObject f = fields(element, "address", "template", "alias", "searchName", "matchedName", "matchOwner");
+                    boolean hasLooseSelfAuthor = v5 && element.isJsonObject() && element.getAsJsonObject().has("looseSelfAuthor");
+                    if (hasAutoLayout) {
+                        boolean hasDisplayName = current && element.isJsonObject() && element.getAsJsonObject().has("selfDisplayName");
+                        JsonObject f = hasDisplayName
+                                ? fields(element, "address", "template", "alias", "searchName", "matchedName",
+                                        "matchOwner", "looseSelfAuthor", "autoLayout", "autoLoginName", "selfDisplayName")
+                                : fields(element, "address", "template", "alias", "searchName", "matchedName",
+                                        "matchOwner", "looseSelfAuthor", "autoLayout", "autoLoginName");
                         String owner = text(f, "matchOwner");
                         java.util.UUID id = owner.isEmpty() ? null : java.util.UUID.fromString(owner);
                         if (id != null && !id.toString().equalsIgnoreCase(owner)) throw new IOException("Invalid match owner");
                         formats.add(new ServerChatFormat(text(f, "address"), text(f, "template"), text(f, "alias"),
-                                text(f, "searchName"), text(f, "matchedName"), id));
+                                text(f, "searchName"), text(f, "matchedName"), id, bool(f, "looseSelfAuthor"),
+                                bool(f, "autoLayout"), text(f, "autoLoginName"),
+                                hasDisplayName ? text(f, "selfDisplayName") : null));
+                    } else if (hasNameMatches && element.isJsonObject() && element.getAsJsonObject().size() != 3) {
+                        JsonObject f = hasLooseSelfAuthor
+                                ? fields(element, "address", "template", "alias", "searchName", "matchedName", "matchOwner", "looseSelfAuthor")
+                                : fields(element, "address", "template", "alias", "searchName", "matchedName", "matchOwner");
+                        String owner = text(f, "matchOwner");
+                        java.util.UUID id = owner.isEmpty() ? null : java.util.UUID.fromString(owner);
+                        if (id != null && !id.toString().equalsIgnoreCase(owner)) throw new IOException("Invalid match owner");
+                        formats.add(new ServerChatFormat(text(f, "address"), text(f, "template"), text(f, "alias"),
+                                text(f, "searchName"), text(f, "matchedName"), id,
+                                hasLooseSelfAuthor && bool(f, "looseSelfAuthor")));
                     } else {
-                        // v3 and the intermediate C1 v4 format have only the manual alias.
+                        // v3 and intermediate v4 three-field layouts; absent v5 flags also stay strict.
                         JsonObject f = fields(element, "address", "template", "alias");
                         formats.add(new ServerChatFormat(text(f, "address"), text(f, "template"), text(f, "alias")));
                     }
@@ -145,7 +170,7 @@ public final class ClientConfigStore {
                 reader.beginObject();
                 while (reader.hasNext()) {
                     String key = reader.nextName();
-                    if (object.has(key) || object.size() >= 6) throw new IOException("Unexpected configuration key: " + key);
+                    if (object.has(key) || object.size() >= 10) throw new IOException("Unexpected configuration key: " + key);
                     int limit = depth == 0 ? switch (key) {
                         case "tags" -> Settings.MAX_TAGS;
                         case "serverFormats" -> Settings.MAX_SERVER_FORMATS;
@@ -172,7 +197,10 @@ public final class ClientConfigStore {
                 case "1" -> new JsonPrimitive(LEGACY_VERSION);
                 case "2" -> new JsonPrimitive(WORD_LIST_VERSION);
                 case "3" -> new JsonPrimitive(SERVER_FORMAT_VERSION);
-                case "4" -> new JsonPrimitive(VERSION);
+                case "4" -> new JsonPrimitive(NAME_MATCH_VERSION);
+                case "5" -> new JsonPrimitive(LOOSE_SELF_VERSION);
+                case "6" -> new JsonPrimitive(AUTO_LAYOUT_VERSION);
+                case "7" -> new JsonPrimitive(VERSION);
                 default -> throw new IOException("Unexpected configuration number");
             };
             default -> throw new IOException("Unexpected configuration value");
@@ -193,13 +221,23 @@ public final class ClientConfigStore {
         return object.get(key).getAsString();
     }
 
+    private static boolean bool(JsonObject object, String key) throws IOException {
+        if (!object.get(key).isJsonPrimitive() || !object.getAsJsonPrimitive(key).isBoolean()) {
+            throw new IOException("Expected boolean: " + key);
+        }
+        return object.get(key).getAsBoolean();
+    }
+
     private record FileData(int version, java.util.List<Settings.Rule> rules, java.util.List<Settings.Tag> tags,
                             java.util.List<FormatData> serverFormats) {}
     private record FormatData(String address, String template, String alias, String searchName,
-                              String matchedName, String matchOwner) {
+                              String matchedName, String matchOwner, boolean looseSelfAuthor, boolean autoLayout,
+                              String autoLoginName, String selfDisplayName) {
         FormatData(ServerChatFormat f) {
+            // Gson omits null fields by default; explicit empty strings must remain present.
             this(f.address(), f.template(), f.alias(), f.searchName(), f.matchedName(),
-                    f.matchOwner() == null ? "" : f.matchOwner().toString());
+                    f.matchOwner() == null ? "" : f.matchOwner().toString(), f.looseSelfAuthor(), f.autoLayout(),
+                    f.autoLoginName(), f.selfDisplayName());
         }
     }
 }

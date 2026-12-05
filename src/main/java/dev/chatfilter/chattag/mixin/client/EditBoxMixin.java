@@ -25,7 +25,7 @@ abstract class EditBoxMixin {
     private void chatfilter$insertShortcut(int keyCode, int scanCode, int modifiers, CallbackInfoReturnable<Boolean> cir) {
         if (!TextInput.isInsertShortcut(keyCode, modifiers)) return;
         EditBox box = (EditBox) (Object) this;
-        if (TextInput.editBox(box) && box.charTyped(TextInput.SECTION_SIGN, modifiers)) cir.setReturnValue(true);
+        if (TextInput.editBox(box) && box.charTyped(TextInput.FORMAT_MARKER, modifiers)) cir.setReturnValue(true);
     }
 
     @Redirect(method = {"renderWidget(Lnet/minecraft/client/gui/GuiGraphics;IIF)V", "getScreenX(I)I"},

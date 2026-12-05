@@ -20,13 +20,41 @@ public final class ServerChatFormat {
     private final String searchName;
     private final String matchedName;
     private final UUID matchOwner;
+    private final boolean looseSelfAuthor;
     private final Layout layout;
+    private final boolean autoLayout;
+    private final String autoLoginName;
+    private final String selfDisplayName; // null = legacy behavior; empty = compatibility without text self decoration.
 
     public ServerChatFormat(String address, String template, String alias) {
         this(address, template, alias, "", "", null);
     }
 
     public ServerChatFormat(String address, String template, String alias, String searchName, String matchedName, UUID matchOwner) {
+        this(address, template, alias, searchName, matchedName, matchOwner, false);
+    }
+
+    public ServerChatFormat(String address, String template, String alias, String searchName, String matchedName,
+                            UUID matchOwner, boolean looseSelfAuthor) {
+        this(address, template, alias, searchName, matchedName, matchOwner, looseSelfAuthor, false, "");
+    }
+
+    /** v6: legacy fields remain stored, but never gate the automatic runtime branch. */
+    public ServerChatFormat(String address, String template, String alias, String searchName, String matchedName,
+                            UUID matchOwner, boolean looseSelfAuthor, boolean autoLayout, String autoLoginName) {
+        this(address, template, alias, searchName, matchedName, matchOwner, looseSelfAuthor, autoLayout, autoLoginName, null);
+    }
+
+    public ServerChatFormat(String address, String template, String alias, String searchName, String matchedName,
+                            UUID matchOwner, boolean looseSelfAuthor, boolean autoLayout, String autoLoginName,
+                            String selfDisplayName) {
+        if (selfDisplayName != null && !validSelfDisplayName(selfDisplayName))
+            throw new IllegalArgumentException("invalid self display name");
+        this.selfDisplayName = selfDisplayName;
+        if (autoLoginName == null || (!autoLoginName.isEmpty() && !Settings.isAccountName(autoLoginName)))
+            throw new IllegalArgumentException("invalid automatic login name");
+        this.autoLayout = autoLayout;
+        this.autoLoginName = autoLoginName;
         this.address = addressKey(address);
         if (this.address == null) throw new IllegalArgumentException("invalid server address");
         if (alias == null || (!alias.isEmpty() && !slotText(alias, MAX_ALIAS))) {
@@ -34,16 +62,24 @@ public final class ServerChatFormat {
         }
         this.template = template;
         this.alias = alias;
-        this.layout = Layout.parse(template);
-        if ((!alias.isEmpty() && !acceptsName(alias)) || searchName == null
+        if (autoLayout && (template == null || template.length() > MAX_TEMPLATE
+                || template.codePoints().anyMatch(ServerChatFormat::badText)
+                || searchName == null || searchName.length() > MAX_ALIAS
+                || matchedName == null || matchedName.length() > MAX_ALIAS
+                || searchName.codePoints().anyMatch(ServerChatFormat::badText)
+                || matchedName.codePoints().anyMatch(ServerChatFormat::badText)))
+            throw new IllegalArgumentException("invalid dormant server fields");
+        this.layout = Layout.parse(autoLayout ? "{name}: {message}" : template);
+        if (!autoLayout && ((!alias.isEmpty() && !acceptsName(alias)) || searchName == null
                 || (!searchName.isEmpty() && !validSearchName(searchName)) || matchedName == null
                 || (matchOwner == null ? !matchedName.isEmpty()
-                        : searchName.isEmpty() || !acceptsName(matchedName))) {
+                        : searchName.isEmpty() || !acceptsName(matchedName)))) {
             throw new IllegalArgumentException("invalid server name match");
         }
         this.searchName = searchName;
         this.matchedName = matchedName;
         this.matchOwner = matchOwner;
+        this.looseSelfAuthor = looseSelfAuthor;
     }
 
     public String address() { return address; }
@@ -52,28 +88,33 @@ public final class ServerChatFormat {
     public String searchName() { return searchName; }
     public String matchedName() { return matchedName; }
     public UUID matchOwner() { return matchOwner; }
+    /** Explicit per-address opt-in; matching behavior is supplied by the client layer. */
+    public boolean looseSelfAuthor() { return looseSelfAuthor; }
+    public boolean autoLayout() { return autoLayout; }
+    public String autoLoginName() { return autoLoginName; }
+    public String selfDisplayName() { return selfDisplayName; }
+
+    public static boolean validSelfDisplayName(String name) {
+        return name != null && (name.isEmpty() || slotText(name, MAX_ALIAS));
+    }
     public boolean hasRank() { return layout.afterRank != null; }
-    public boolean acceptsName(String name) { return slotText(name, MAX_ALIAS) && !name.contains(layout.afterName.mark()); }
+    public boolean acceptsName(String name) { return autoLayout ? Settings.isAccountName(name) : slotText(name, MAX_ALIAS) && !name.contains(layout.afterName.mark()); }
 
     public static boolean validSearchName(String name) {
-        return name != null && slotText(name, MAX_ALIAS) && name.codePoints().allMatch(c -> Character.isLetter(c)
-                || switch (Character.getType(c)) {
-                    case Character.DECIMAL_DIGIT_NUMBER, Character.LETTER_NUMBER, Character.OTHER_NUMBER,
-                            Character.NON_SPACING_MARK, Character.COMBINING_SPACING_MARK, Character.ENCLOSING_MARK,
-                            Character.CONNECTOR_PUNCTUATION -> true;
-                    default -> false;
-                });
+        return name != null && slotText(name, MAX_ALIAS) && name.codePoints().allMatch(ServerChatFormat::nameChar);
     }
 
     @Override
     public boolean equals(Object other) {
         return other instanceof ServerChatFormat f && address.equals(f.address)
                 && template.equals(f.template) && alias.equals(f.alias) && searchName.equals(f.searchName)
-                && matchedName.equals(f.matchedName) && Objects.equals(matchOwner, f.matchOwner);
+                && matchedName.equals(f.matchedName) && Objects.equals(matchOwner, f.matchOwner)
+                && looseSelfAuthor == f.looseSelfAuthor && autoLayout == f.autoLayout && autoLoginName.equals(f.autoLoginName)
+                && Objects.equals(selfDisplayName, f.selfDisplayName);
     }
 
     @Override
-    public int hashCode() { return Objects.hash(address, template, alias, searchName, matchedName, matchOwner); }
+    public int hashCode() { return Objects.hash(address, template, alias, searchName, matchedName, matchOwner, looseSelfAuthor, autoLayout, autoLoginName, selfDisplayName); }
 
     /** A local syntactic key, not a resolved address. In particular, no DNS/SRV or endpoint aliases. */
     public static String addressKey(String input) {
@@ -169,6 +210,10 @@ public final class ServerChatFormat {
 
     /** Pulls only the heading through the first exact name fence, never the body of a valid line. */
     public Author parseAuthor(IntSupplier next) {
+        if (autoLayout) {
+            AutoHeading heading = automatic(next);
+            return heading == null ? null : heading.author();
+        }
         if (!consume(next, layout.open, 0)) return null;
         int start = layout.open.length();
         if (layout.afterRank != null) {
@@ -184,15 +229,170 @@ public final class ServerChatFormat {
 
     /** Projects a complete display heading through the configured layout, without inventing a rank. */
     public String nameInTitle(String title) {
+        if (autoLayout) {
+            AutoHeading heading = autoTitle(title);
+            return heading == null ? null : title.substring(heading.nameStart(), heading.nameEnd());
+        }
         String line = title + layout.afterName.literal;
         var author = parseAuthor(line);
         return author != null && author.messageStart == line.length() ? title.substring(author.start, author.end) : null;
     }
 
     public String authorTitle(String head, Author author) {
+        if (autoLayout) return head.substring(0, author.end()).strip();
         int start = hasRank() ? layout.open.lastIndexOf(layout.rankOpen)
                 : layout.open.codePoints().anyMatch(Character::isLetterOrDigit) ? 0 : author.start;
         return head.substring(start, author.end).strip();
+    }
+
+    /** Original UTF-16 ranges; outer syntax is not a server title. */
+    public record AutoHeading(int headStart, int headEnd, int nameStart, int nameEnd, int messageStart,
+                              boolean bedwars) {
+        public Author author() { return new Author(nameStart, nameEnd, messageStart); }
+    }
+
+    public static AutoHeading automatic(String line) {
+        if (line == null) return null;
+        var points = line.codePoints().iterator();
+        return automatic(() -> points.hasNext() ? points.nextInt() : -1);
+    }
+
+    /** One grammar choice, one first delimiter; at most one ASCII space after a colon. */
+    public static AutoHeading automatic(IntSupplier next) { return automatic(next, null); }
+
+    public static AutoHeading automatic(IntSupplier next, String selfDisplayName) {
+        int first = next.getAsInt();
+        if (first < 0) return null;
+        boolean angle = first == '<';
+        var head = new StringBuilder();
+        int cp = angle ? next.getAsInt() : first;
+        while (cp >= 0 && !(angle ? cp == '>' : cp == ':' || cp == '：')) {
+            if (badText(cp) || head.length() + Character.charCount(cp) > MAX_ALIAS) return null;
+            head.appendCodePoint(cp);
+            cp = next.getAsInt();
+        }
+        if (cp < 0) return null;
+        int after = next.getAsInt();
+        if (angle && after != ' ') return null;
+        int offset = angle ? 1 : 0;
+        int message = offset + head.length() + 1 + (after == ' ' ? 1 : 0);
+        String text = head.toString();
+        AutoHeading title = autoTitle(text, selfDisplayName);
+        if (title == null && selfDisplayName != null && !angle) title = bareRankTitle(text, selfDisplayName);
+        return title == null ? null : new AutoHeading(offset, offset + head.length(),
+                offset + title.nameStart(), offset + title.nameEnd(), message, title.bedwars());
+    }
+
+    /** A single bare badge in compatible colon chat; keep its original span outside the name. */
+    private static AutoHeading bareRankTitle(String head, String selfDisplayName) {
+        int space = head.indexOf(' ');
+        if (space <= 0 || !head.substring(0, space).matches("[A-Z][A-Z0-9+_-]*")) return null;
+        int start = space + 1;
+        while (start < head.length() && head.charAt(start) == ' ') start++;
+        var player = autoTitle(head.substring(start), selfDisplayName);
+        if (player == null || player.nameStart() != 0) return null;
+        return new AutoHeading(0, head.length(), start, start + player.nameEnd(), -1, false);
+    }
+
+    /** Titles: explicit nonnested [] / () / {} pairs, ASCII-space separated. */
+    public static AutoHeading autoTitle(String head) { return autoTitle(head, null); }
+
+    public static AutoHeading autoTitle(String head, String selfDisplayName) {
+        if (head == null || head.isEmpty() || head.length() > MAX_ALIAS
+                || head.codePoints().anyMatch(ServerChatFormat::badText)) return null;
+        int end = head.length();
+        while (end > 0 && head.charAt(end - 1) == ' ') end--;
+        int at = 0;
+        boolean bedwars = false;
+        if (end > 8 && asciiPrefix(head, "bedwars") && head.charAt(7) == ' ') {
+            at = 8;
+            while (at < end && head.charAt(at) == ' ') at++;
+            int digits = at;
+            while (at < end && head.charAt(at) >= '0' && head.charAt(at) <= '9') at++;
+            if (at == digits || at + 1 >= end || head.charAt(at++) != '赢'
+                    || (head.charAt(at) != '!' && head.charAt(at) != '！')) return null;
+            at++;
+            while (at < end && head.charAt(at) == ' ') at++;
+            bedwars = true;
+        } else {
+            while (at < end && closeBracket(head.charAt(at)) != 0) {
+                at = titleEnd(head, at, end);
+                if (at < 0 || at == end || head.charAt(at) != ' ') return null;
+                while (at < end && head.charAt(at) == ' ') at++;
+            }
+        }
+        int start = at;
+        if (selfDisplayName == null) {
+            while (at < end && accountChar(head.charAt(at))) at++;
+            if (!Settings.isAccountName(head.substring(start, at))) return null;
+        } else if (!selfDisplayName.isEmpty() && selfDisplayName.length() <= end - at
+                && head.startsWith(selfDisplayName, at)
+                && (at + selfDisplayName.length() == end || head.charAt(at + selfDisplayName.length()) == ' ')
+                && selfDisplayName.chars().noneMatch(c -> "[](){}<>:：".indexOf(c) >= 0)) {
+            at += selfDisplayName.length();
+        } else {
+            while (at < end && nameChar(head.codePointAt(at))) at += Character.charCount(head.codePointAt(at));
+            if (at == start) return null;
+        }
+        int nameEnd = at;
+        while (at < end) {
+            if (head.charAt(at) != ' ') return null;
+            while (at < end && head.charAt(at) == ' ') at++;
+            if (at == end) break;
+            at = titleEnd(head, at, end);
+            if (at < 0) return null;
+        }
+        if (selfDisplayName != null) {
+            // An exact repeat in a title is ambiguous; a similar name or a larger title is not a match.
+            String name = head.substring(start, nameEnd);
+            for (int i = 0; i < end; i++) {
+                if (i == start) { i = nameEnd - 1; continue; }
+                if (closeBracket(head.charAt(i)) == 0) continue;
+                int close = titleEnd(head, i, end);
+                if (close < 0) return null;
+                String title = head.substring(i + 1, close - 1).strip();
+                if (title.equals(name) || (Settings.isAccountName(name) && title.equalsIgnoreCase(name))) return null;
+                i = close - 1;
+            }
+        }
+        return new AutoHeading(0, head.length(), start, nameEnd, -1, bedwars);
+    }
+
+    private static boolean asciiPrefix(String text, String lower) {
+        if (text.length() < lower.length()) return false;
+        for (int i = 0; i < lower.length(); i++) {
+            char c = text.charAt(i);
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (c != lower.charAt(i)) return false;
+        }
+        return true;
+    }
+
+    private static boolean nameChar(int cp) {
+        return Character.isLetter(cp) || switch (Character.getType(cp)) {
+            case Character.DECIMAL_DIGIT_NUMBER, Character.LETTER_NUMBER, Character.OTHER_NUMBER,
+                    Character.NON_SPACING_MARK, Character.COMBINING_SPACING_MARK, Character.ENCLOSING_MARK,
+                    Character.CONNECTOR_PUNCTUATION -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean accountChar(char c) {
+        return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_';
+    }
+
+    private static char closeBracket(char c) { return switch (c) { case '[' -> ']'; case '(' -> ')'; case '{' -> '}'; default -> 0; }; }
+
+    private static int titleEnd(String text, int at, int end) {
+        char close = closeBracket(text.charAt(at));
+        if (close == 0) return -1;
+        int from = ++at;
+        while (at < end && text.charAt(at) != close) {
+            char c = text.charAt(at++);
+            if (closeBracket(c) != 0 || c == ']' || c == ')' || c == '}' || c == ':' || c == '：'
+                    || c == '<' || c == '>') return -1;
+        }
+        return at == from || at == end ? -1 : at + 1;
     }
 
     private static boolean consume(IntSupplier next, String literal, int start) {

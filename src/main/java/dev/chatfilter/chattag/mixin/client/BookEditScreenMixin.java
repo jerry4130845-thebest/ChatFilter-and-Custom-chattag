@@ -27,7 +27,7 @@ abstract class BookEditScreenMixin {
     @Inject(method = {"bookKeyPressed(III)Z", "titleKeyPressed(III)Z"}, at = @At("HEAD"), cancellable = true)
     private void chatfilter$insertShortcut(int keyCode, int scanCode, int modifiers, CallbackInfoReturnable<Boolean> cir) {
         if (TextInput.isInsertShortcut(keyCode, modifiers)) {
-            cir.setReturnValue(((BookEditScreen) (Object) this).charTyped(TextInput.SECTION_SIGN, modifiers));
+            cir.setReturnValue(((BookEditScreen) (Object) this).charTyped(TextInput.FORMAT_MARKER, modifiers));
         }
     }
 

@@ -47,13 +47,39 @@ public final class RuleEngine {
     }
 
     private static void collect(String body, String needle, int start, int end, List<Range> hits) {
-        for (int limit = end - needle.length(); start <= limit;) {
-            // Search only this visible segment; never inspect or cross a protected range.
-            int match = body.indexOf(needle, start, end);
+        boolean left = asciiWord(needle.charAt(0)), right = asciiWord(needle.charAt(needle.length() - 1));
+        for (int next = start, limit = end - needle.length(); next <= limit;) {
+            // A protected range ends the readable segment; never look through or into it.
+            int match = body.indexOf(needle, next, end);
             if (match < 0) break;
-            start = match + needle.length();
-            hits.add(new Range(match, start));
+            int after = match + needle.length();
+            if ((left && match > start && word(neighbor(body, match - 1, start, -1)))
+                    || (right && after < end && word(neighbor(body, after, end - 1, 1)))) {
+                next = match + 1; // A rejected occurrence can overlap a valid one.
+                continue;
+            }
+            hits.add(new Range(match, after));
+            next = after;
         }
+    }
+
+    private static boolean asciiWord(char c) {
+        return c == '_' || c <= 0x7f && Character.isLetterOrDigit(c);
+    }
+
+    private static int neighbor(String text, int at, int edge, int direction) {
+        char c = text.charAt(at);
+        if (at == edge) return c;
+        return direction < 0 && Character.isLowSurrogate(c) ? text.codePointBefore(at + 1)
+                : direction > 0 && Character.isHighSurrogate(c) ? text.codePointAt(at) : c;
+    }
+
+    private static boolean word(int cp) {
+        return Character.isLetterOrDigit(cp) || switch (Character.getType(cp)) {
+            case Character.LETTER_NUMBER, Character.OTHER_NUMBER, Character.NON_SPACING_MARK,
+                    Character.COMBINING_SPACING_MARK, Character.ENCLOSING_MARK, Character.CONNECTOR_PUNCTUATION -> true;
+            default -> false;
+        };
     }
 
     public static boolean isLSpam(String text) {

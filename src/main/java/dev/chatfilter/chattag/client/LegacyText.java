@@ -1,5 +1,6 @@
 package dev.chatfilter.chattag.client;
 
+import dev.chatfilter.chattag.core.FormatCodes;
 import dev.chatfilter.chattag.core.ServerChatFormat;
 import dev.chatfilter.chattag.core.Settings;
 import net.minecraft.ChatFormatting;
@@ -20,28 +21,23 @@ public final class LegacyText {
     private LegacyText() {}
 
     public static MutableComponent render(String input, Style base) {
-        return render(input, base, false);
-    }
-
-    private static MutableComponent render(String input, Style base, boolean asciiCodesOnly) {
         MutableComponent result = Component.empty();
         var run = new StringBuilder();
         Style style = base;
-        for (int i = 0; i < input.length(); i++) {
-            char ch = input.charAt(i);
-            if (ch != '§') {
-                run.append(ch);
+        for (int offset = 0; offset < input.length();) {
+            FormatCodes.Token token = FormatCodes.next(input, offset);
+            offset += token.consumed();
+            if (token.kind() == FormatCodes.Kind.LITERAL) {
+                run.append(token.literal());
                 continue;
             }
-            // OutboundText recognizes only ASCII codes. Vanilla's Unicode case-fold would also accept K as k.
-            ChatFormatting format = i + 1 < input.length() && (!asciiCodesOnly || input.charAt(i + 1) < 128)
-                    ? ChatFormatting.getByCode(input.charAt(i + 1)) : null;
-            if (format == null) continue;
+            if (token.kind() != FormatCodes.Kind.FORMAT) continue;
+            // The shared tokenizer has already restricted and normalized the code to ASCII.
+            ChatFormatting format = ChatFormatting.getByCode(token.code());
             if (!run.isEmpty()) {
                 result.append(Component.literal(run.toString()).setStyle(style));
                 run.setLength(0);
             }
-            i++;
             if (format == ChatFormatting.RESET) style = base;
             else if (format.isColor()) {
                 style = style.withColor(format).withBold(false).withItalic(false).withUnderlined(false)
@@ -53,7 +49,7 @@ public final class LegacyText {
     }
 
     static Component renderChat(String raw, String payload) {
-        MutableComponent rendered = render(raw, Style.EMPTY, true);
+        MutableComponent rendered = render(raw, Style.EMPTY);
         if (!rendered.getString().equals(payload)) return null;
         boolean styled = false;
         char last = 0;
@@ -68,8 +64,8 @@ public final class LegacyText {
     }
 
     static TextColor nameColor(String code) {
-        if (!Settings.isValidNameColor(code) || code.isEmpty()) return null;
-        ChatFormatting format = ChatFormatting.getByCode(code.charAt(1));
+        if (!FormatCodes.isValidNameColor(code) || code.isEmpty()) return null;
+        ChatFormatting format = ChatFormatting.getByCode(FormatCodes.next(code, 0).code());
         return format != null && format.isColor() ? TextColor.fromLegacyFormat(format) : null;
     }
 
@@ -101,6 +97,16 @@ public final class LegacyText {
         return start < 0 || insideTitle(text, start) ? -1 : start;
     }
 
+    /** Also detects repeated peer names: ambiguity must not turn a conflict into a non-match. */
+    static boolean containsAccountWord(CharSequence text, String account) {
+        if (!Settings.isAccountName(account)) return false;
+        var words = NAME_WORD.matcher(text);
+        while (words.find()) {
+            if (words.group().equalsIgnoreCase(account)) return true;
+        }
+        return false;
+    }
+
     static String candidateTitle(Component sender, Style inherited) {
         if (sender == null) return null;
         var view = new NameView(4 * ServerChatFormat.MAX_ALIAS, true);
@@ -111,17 +117,57 @@ public final class LegacyText {
         return text.isEmpty() || text.indexOf('§') >= 0 ? null : text;
     }
 
-    static Component decorateMatchedName(Component sender, String account, ServerChatFormat format, Settings.Tag tag, Style inherited) {
+    /** Validated player identity: read actual SENDER literals, without template/candidate cleaning. */
+    static Component decorateAccountName(Component sender, String account, Settings.Tag tag, Style inherited) {
+        var view = safeNameView(sender, inherited);
+        if (view == null) return null;
+        var name = ServerNameMatches.selfName(view.text, account);
+        return name == null ? null : decorateRange(view, name.start(), name.end(), tag);
+    }
+
+    /** Legacy manual alias compatibility is explicit, strict, whole-slot and never an account fallback. */
+    static Component decorateStrictAlias(Component sender, String account, ServerChatFormat format,
+                                         Settings.Tag tag, Style inherited) {
+        if (format.looseSelfAuthor() || format.alias().isEmpty()) return null;
+        var view = safeNameView(sender, inherited);
+        if (view == null || containsAccountWord(view.text, account)) return null;
+        String title = view.text.toString(), slot = ServerNameMatches.project(format, title);
+        if (!format.alias().equals(slot) || !title.equals(slot) || visibleNameStart(title, slot) != 0) return null;
+        return decorateRange(view, 0, title.length(), tag);
+    }
+
+    private static NameView safeNameView(Component sender, Style inherited) {
         var view = new NameView();
-        if (!view.read(sender, Style.EMPTY, 0)) return null;
+        if (sender == null || !view.read(sender, Style.EMPTY, 0) || inherited.isObfuscated()
+                || view.runs.stream().anyMatch(run -> run.style().applyTo(inherited).isObfuscated())) return null;
+        return view;
+    }
+
+    static Component decorateMatchedName(Component sender, String account, ServerChatFormat format, Settings.Tag tag, Style inherited) {
+        return decorateMatchedName(sender, account, format, tag, inherited, null);
+    }
+
+    /** parsedSelfSlot, when supplied, was parsed from the actual structured heading wholly inside SENDER. */
+    static Component decorateMatchedName(Component sender, String account, ServerChatFormat format, Settings.Tag tag,
+                                         Style inherited, String parsedSelfSlot) {
+        var view = safeNameView(sender, inherited);
+        if (view == null) return null;
         String title = view.text.toString();
-        String slot = ServerNameMatches.project(format, title);
-        if (!format.matchedName().equals(slot) || !title.endsWith(slot)) return null;
-        var name = ServerNameMatches.baseName(slot, account, format.searchName());
+        // Strict alias compatibility must not rescue a missing/ambiguous visible account token.
+        if (!format.looseSelfAuthor() && containsAccountWord(title, account)) return null;
+        // Dynamic mode still uses the exact template and first fence. A saved title/search alias is not identity.
+        String slot = format.looseSelfAuthor() ? (parsedSelfSlot != null ? parsedSelfSlot : format.nameInTitle(title))
+                : ServerNameMatches.project(format, title);
+        if (slot == null || (!format.looseSelfAuthor() && !format.matchedName().equals(slot)) || !title.endsWith(slot)) return null;
+        var name = format.looseSelfAuthor() ? ServerNameMatches.selfName(slot, account)
+                : ServerNameMatches.baseName(slot, account, format.searchName());
         if (name == null) return null;
         int start = title.length() - slot.length() + name.start(), end = title.length() - slot.length() + name.end();
         if (visibleNameStart(view.text, title.substring(start, end)) != start) return null;
-        for (NameRun run : view.runs) if (run.style().applyTo(inherited).isObfuscated()) return null;
+        return decorateRange(view, start, end, tag);
+    }
+
+    private static Component decorateRange(NameView view, int start, int end, Settings.Tag tag) {
         var output = Component.empty();
         var base = Component.empty();
         var tail = Component.empty();

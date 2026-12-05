@@ -64,14 +64,18 @@ abstract class ClientPacketListenerMixin implements LocalChatStyle.Access {
         return OutboundText.command(command);
     }
 
-    @Inject(method = "sendCommand(Ljava/lang/String;)V", at = @At("HEAD"), cancellable = true)
+    @Inject(method = "sendCommand(Ljava/lang/String;)V", at = @At(value = "INVOKE",
+            target = "Lnet/neoforged/neoforge/client/ClientCommandHandler;runCommand(Ljava/lang/String;)Z",
+            ordinal = 0, shift = At.Shift.BEFORE), cancellable = true, require = 1, allow = 1)
     private void chatfilter$skipEmptySigned(String command, CallbackInfo ci) {
-        // Safe whether this callback observes the original or the already-cleaned argument.
-        if (OutboundText.command(command).isEmpty()) ci.cancel();
+        // HEAD ModifyVariable has cleaned this argument once; escapes make a second pass unsafe.
+        if (command.isEmpty()) ci.cancel();
     }
 
-    @Inject(method = "sendUnsignedCommand(Ljava/lang/String;)Z", at = @At("HEAD"), cancellable = true)
+    @Inject(method = "sendUnsignedCommand(Ljava/lang/String;)Z", at = @At(value = "INVOKE",
+            target = "Lnet/neoforged/neoforge/client/ClientCommandHandler;runCommand(Ljava/lang/String;)Z",
+            ordinal = 0, shift = At.Shift.BEFORE), cancellable = true, require = 1, allow = 1)
     private void chatfilter$skipEmptyUnsigned(String command, CallbackInfoReturnable<Boolean> cir) {
-        if (OutboundText.command(command).isEmpty()) cir.setReturnValue(false);
+        if (command.isEmpty()) cir.setReturnValue(false);
     }
 }

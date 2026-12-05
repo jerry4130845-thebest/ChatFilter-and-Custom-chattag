@@ -1,19 +1,25 @@
 package dev.chatfilter.chattag.client;
 
 import dev.chatfilter.chattag.core.FilterBook;
+import dev.chatfilter.chattag.core.FormatCodes;
 import dev.chatfilter.chattag.core.RuleEngine;
 import dev.chatfilter.chattag.core.ServerChatFormat;
 import dev.chatfilter.chattag.core.Settings;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.tooltip.BelowOrAboveWidgetTooltipPositioner;
+import net.minecraft.client.gui.screens.inventory.tooltip.ClientTooltipPositioner;
+import net.minecraft.client.gui.screens.inventory.tooltip.MenuTooltipPositioner;
 import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.Style;
+import net.minecraft.util.FormattedCharSequence;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.tinyfd.TinyFileDialogs;
 
@@ -24,8 +30,8 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.ToIntFunction;
 
 final class SettingsScreen extends Screen {
     private static final String KEY = "chatfilter_chattag.";
@@ -42,6 +48,7 @@ final class SettingsScreen extends Screen {
     private final List<RuleDraft> rules = new ArrayList<>();
     private final List<TagDraft> tags = new ArrayList<>();
     private final List<FieldLabel> labels = new ArrayList<>();
+    private final List<LiteralHint> literalHints = new ArrayList<>();
     private final List<ServerDraft> servers = new ArrayList<>();
     private Page page = Page.RULES;
     private int ruleIndex;
@@ -59,12 +66,14 @@ final class SettingsScreen extends Screen {
     private EditBox prefixBox;
     private EditBox suffixBox;
     private EditBox nameColorBox;
+    private EditBox spaceActivatedColorBox;
     private RuleRowButton selectedRow;
-    private EditBox matchedBox;
-    private Button candidateButton, previousCandidate, nextCandidate, clearMatch;
-    private List<ServerNameMatches.Candidate> candidates = List.of();
-    private ServerNameMatches.Scope candidateScope;
-    private int candidateIndex, candidateTicks;
+    // Inert fields required only by the exact-preserved independent diagnostics return block.
+    private Button candidateButton;
+    private final List<ServerNameMatches.Candidate> candidates = List.of();
+    private int candidateIndex;
+    private Button diagnosticButton;
+    private Button selfTagButton;
 
     SettingsScreen(Screen parent, ClientConfigStore store) {
         super(tr("title"));
@@ -78,12 +87,19 @@ final class SettingsScreen extends Screen {
     @Override
     protected void init() {
         labels.clear();
+        literalHints.clear();
+        spaceActivatedColorBox = null;
         prefixBox = suffixBox = nameColorBox = null;
         selectedRow = null;
-        matchedBox = null;
-        candidateButton = previousCandidate = nextCandidate = clearMatch = null;
+        candidateButton = null;
         formWidth = Math.max(0, Math.min(width - 12, 600));
         left = (width - formWidth) / 2;
+        diagnosticButton = selfTagButton = null;
+        if (formWidth >= 24 && height >= 48) {
+            int diagnosticWidth = Math.min(112, Math.max(24, formWidth / 3));
+            diagnosticButton = addRenderableWidget(new NavigationButton(left + formWidth - diagnosticWidth, 0,
+                    diagnosticWidth, 14, tr("button.diagnostics"), () -> minecraft.setScreen(new DiagnosticScreen(this))));
+        }
         if (!fitsEditor()) {
             if (formWidth > 0 && height >= 24) button("cancel", left, height - 24, formWidth, this::onClose);
             return;
@@ -174,6 +190,10 @@ final class SettingsScreen extends Screen {
         button("next", left + cell + GAP, 36, cell, () -> select(tagIndex + 1)).active = tagIndex + 1 < tags.size();
         button("add", left + 2 * (cell + GAP), 36, cell, this::add).active = tags.size() < Settings.MAX_TAGS;
         button("delete", left + 3 * (cell + GAP), 36, cell, this::delete).active = !tags.isEmpty();
+        int selfWidth = formWidth / 2;
+        selfTagButton = button("detected_self", left + formWidth - selfWidth, 56, selfWidth, this::selectDetectedSelf);
+        selfTagButton.setTooltip(Tooltip.create(tr("help.detected_self")));
+        selfTagButton.active = ChatPresenter.detectedSelf() != null;
         if (!tags.isEmpty()) {
             TagDraft t = tags.get(tagIndex);
             field("account", 80, t.account, Settings.MAX_ACCOUNT, value -> t.account = value);
@@ -189,144 +209,116 @@ final class SettingsScreen extends Screen {
         button("next", left + cell + GAP, 36, cell, () -> select(serverIndex + 1)).active = serverIndex + 1 < servers.size();
         button("add", left + 2 * (cell + GAP), 36, cell, this::add).active = servers.size() < Settings.MAX_SERVER_FORMATS;
         button("delete", left + 3 * (cell + GAP), 36, cell, this::delete).active = !servers.isEmpty();
-        var current = button("current_server", left, 65, formWidth, this::fillCurrentServer);
-        current.active = ServerChatTags.currentAddress(minecraft) != null;
+        int currentWidth = formWidth / 2;
+        Button current = button("current_server", left + formWidth - currentWidth, 55, currentWidth, this::useCurrentServer);
         current.setTooltip(Tooltip.create(tr("help.current_server")));
+        current.active = ServerChatTags.currentAddress(minecraft) != null;
         if (servers.isEmpty()) return;
-
         ServerDraft f = servers.get(serverIndex);
-        field("server_address", 85, f.address, ServerChatFormat.MAX_ADDRESS, value -> f.setAddress(value));
-        field("server_template", 105, f.template, ServerChatFormat.MAX_TEMPLATE, value -> {
-            if (!f.template.equals(value)) f.clearMatch();
-            f.template = value;
-        });
-        field("server_alias", 125, f.alias, ServerChatFormat.MAX_ALIAS, value -> f.alias = value);
-        int actionWidth = Math.min(formWidth / 3, 97);
-        field("search_name", 145, f.searchInput, ServerChatFormat.MAX_ALIAS, value -> {
-            if (!value.equals(f.searchInput)) f.clearMatch();
-            f.searchInput = value;
-            if (value.isEmpty()) f.searchName = "";
-        }, actionWidth + GAP);
-        button("auto_match", left + formWidth - actionWidth, 145, actionWidth, () -> armSearch(f))
-                .setTooltip(Tooltip.create(tr("help.auto_match")));
-        int arrow = 22;
-        previousCandidate = button("candidate_prev", left, 165, arrow, () -> moveCandidate(-1));
-        nextCandidate = button("candidate_next", left + formWidth - arrow, 165, arrow, () -> moveCandidate(1));
-        candidateButton = button("candidate_empty", left + arrow + GAP, 165, formWidth - 2 * (arrow + GAP),
-                () -> stageCandidate(f));
-        matchedBox = field("matched_name", 185, f.matchedName, ServerChatFormat.MAX_ALIAS, value -> {}, actionWidth + GAP);
-        matchedBox.setEditable(false);
-        clearMatch = button("clear_match", left + formWidth - actionWidth, 185, actionWidth, () -> {
-            f.clearMatch();
-            updateMatchWidgets();
-        });
-        candidates = List.of();
-        candidateScope = null;
-        candidateIndex = 0;
-        refreshCandidates();
+        field("server_address", 77, f.address, ServerChatFormat.MAX_ADDRESS, value -> f.address = value);
+        field("self_display_name", 97, f.displayName, ServerChatFormat.MAX_ALIAS, value -> f.displayName = value);
     }
 
-    @Override
-    public void tick() {
-        super.tick();
-        if (candidateButton != null && ++candidateTicks >= 10) {
-            candidateTicks = 0;
-            refreshCandidates();
-        }
-    }
-
-    private void armSearch(ServerDraft f) {
-        if (f.searchInput.isEmpty() || !ServerChatFormat.validSearchName(f.searchInput)) {
-            error("invalid_search_name");
-            return;
-        }
-        try {
-            new ServerChatFormat(f.address, f.template, f.alias, f.searchInput, "", null);
-        } catch (IllegalArgumentException e) {
-            error("invalid_server");
-            return;
-        }
-        f.searchName = f.searchInput;
-        refreshCandidates();
-        statusError = false;
-        status = tr("search_draft");
-    }
-
-    private void refreshCandidates() {
-        if (candidateButton == null) return;
-        ServerDraft f = servers.get(serverIndex);
-        var scope = ServerNameMatches.scope(minecraft);
-        List<ServerNameMatches.Candidate> items = List.of();
-        if (!f.searchName.isEmpty() && f.searchName.equals(f.searchInput)) {
-            try {
-                items = ServerNameMatches.candidates(minecraft, f.value());
-            } catch (IllegalArgumentException ignored) {
-                // An incomplete address/template/alias is a normal draft state.
-            }
-        }
-        if (!items.equals(candidates) || !java.util.Objects.equals(candidateScope, scope)) {
-            var previous = java.util.Objects.equals(candidateScope, scope) && !candidates.isEmpty()
-                    ? candidates.get(candidateIndex) : null;
-            candidates = items;
-            candidateScope = scope;
-            candidateIndex = previous == null ? 0 : Math.max(0, candidates.indexOf(previous));
-        }
-        updateMatchWidgets();
-    }
-
-    private void moveCandidate(int delta) {
-        if (candidates.isEmpty()) return;
-        candidateIndex = Math.clamp(candidateIndex + delta, 0, candidates.size() - 1);
-        updateMatchWidgets();
-    }
-
-    private void stageCandidate(ServerDraft f) {
-        var before = candidateScope;
-        var selected = candidates.isEmpty() ? null : candidates.get(candidateIndex);
-        refreshCandidates();
-        if (selected == null || !selected.selectable() || !java.util.Objects.equals(before, candidateScope)
-                || candidateScope == null || !candidates.contains(selected)) return;
-        f.matchedName = selected.name();
-        f.matchOwner = candidateScope.owner();
-        f.pendingScope = candidateScope;
-        updateMatchWidgets();
-        statusError = false;
-        status = tr("candidate_draft");
-    }
-
-    private void updateMatchWidgets() {
-        var f = servers.get(serverIndex);
-        if (!matchedBox.getValue().equals(f.matchedName)) matchedBox.setValue(f.matchedName);
-        clearMatch.active = !f.matchedName.isEmpty();
-        previousCandidate.active = candidateIndex > 0;
-        nextCandidate.active = candidateIndex + 1 < candidates.size();
-        var candidate = candidates.isEmpty() ? null : candidates.get(candidateIndex);
-        candidateButton.active = candidate != null && candidate.selectable();
-        if (candidate == null) {
-            candidateButton.setMessage(tr(f.searchName.isEmpty() ? "button.candidate_empty" : "button.candidate_none"));
-            candidateButton.setTooltip(Tooltip.create(tr("help.auto_match")));
-        } else {
-            String label = tr("button.candidate", candidateIndex + 1, candidates.size(), candidate.title()).getString();
-            int available = candidateButton.getWidth() - 8;
-            if (font.width(label) > available) label = font.plainSubstrByWidth(label, available - font.width("…")) + "…";
-            candidateButton.setMessage(Component.literal(label));
-            candidateButton.setTooltip(Tooltip.create(tr(candidate.selectable() ? "help.candidate" : "help.candidate_ambiguous",
-                    candidate.title(), candidate.name())));
-        }
-    }
-
-    private void fillCurrentServer() {
+    private void useCurrentServer() {
         String address = ServerChatTags.currentAddress(minecraft);
         if (address == null) return;
         for (int i = 0; i < servers.size(); i++) {
-            if (address.equals(ServerChatFormat.addressKey(servers.get(i).address))) {
+            var draft = servers.get(i);
+            if (address.equals(ServerChatFormat.addressKey(draft.address))) {
+                draft.enableCompatibility = true;
                 select(i);
                 return;
             }
         }
-        if (servers.isEmpty()) servers.add(new ServerDraft(address, "", ""));
-        else servers.get(serverIndex).setAddress(address);
-        select(serverIndex);
+        if (!servers.isEmpty() && servers.get(serverIndex).address.isEmpty()) {
+            var draft = servers.get(serverIndex);
+            draft.address = address;
+            draft.enableCompatibility = true;
+            select(serverIndex);
+        } else if (servers.size() < Settings.MAX_SERVER_FORMATS) {
+            servers.add(new ServerDraft(address));
+            select(servers.size() - 1);
+        } else error("server_limit");
+    }
+
+    private void selectDetectedSelf() {
+        var self = ChatPresenter.detectedSelf();
+        if (self == null) return;
+        String uuid = self.id().toString();
+        int byAccount = -1;
+        for (int i = 0; i < tags.size(); i++) {
+            String account = tags.get(i).account;
+            if (uuid.equalsIgnoreCase(account)) { select(i); return; }
+            if (account.equalsIgnoreCase(self.account())) byAccount = i;
+        }
+        if (byAccount >= 0) select(byAccount);
+        else if (!tags.isEmpty() && tags.get(tagIndex).account.isEmpty()) {
+            tags.get(tagIndex).account = uuid;
+            select(tagIndex);
+        } else if (tags.size() < Settings.MAX_TAGS) {
+            tags.add(new TagDraft(uuid, "", "", ""));
+            select(tags.size() - 1);
+        } else error("tag_limit");
+    }
+
+    // Inert compatibility for the exact-preserved independent diagnostics' return path.
+    // No candidate widgets, polling, parsing, save gate or observation cache is created here.
+    private void updateMatchWidgets() {}
+
+    private void renderInspection(GuiGraphics g) {
+        var view = ChatPresenter.inspectionSnapshot();
+        int y = 119, bottom = height - 40, step = Math.max(1, font.lineHeight);
+        var lines = new ArrayList<String>();
+        lines.add(tr("inspection.status", tr("inspection.state." + id(view.status()))).getString());
+        lines.add(tr("inspection.source_label", tr("inspection.source." + id(view.source()))).getString());
+        boolean located = view.nameLocated();
+        lines.add(tr("inspection.rank_left", inspectionValue(view.rankLeft(), located, true)).getString());
+        lines.add(tr("inspection.rank_right", inspectionValue(view.rankRight(), located, true)).getString());
+        lines.add(tr("inspection.name", inspectionValue(view.name(), located, false)).getString());
+        lines.add(tr("inspection.message", inspectionValue(view.message(), view.bodyLocated(), false)).getString());
+        lines.add(tr("inspection.text_risk").getString());
+        int rows = Math.max(0, (bottom - y) / step);
+        boolean clipped = view.truncated() || lines.size() > rows;
+        // Reserve one final line for an explicit truncation marker. Every field gets a row
+        // at 300x240; extra height is used for finite codepoint-safe body wrapping.
+        int payloadRows = Math.max(0, rows - 1);
+        String bodyLine = lines.remove(5);
+        var bodyLines = inspectionWrap(bodyLine, Math.min(16, Math.max(1, payloadRows - lines.size())));
+        lines.addAll(5, bodyLines);
+        if (!String.join("", bodyLines).equals(bodyLine)) clipped = true;
+        for (int i = 0; i < lines.size() && i < payloadRows; i++) {
+            String text = lines.get(i);
+            int end = text.length();
+            while (end > 0 && font.width(TextInput.literal(text.substring(0, end))) > formWidth - 2)
+                end = text.offsetByCodePoints(end, -1);
+            if (end != text.length()) clipped = true;
+            g.drawString(font, TextInput.literal(text.substring(0, end)), left, y, 0xe0e0e0);
+            y += step;
+        }
+        if (clipped && y + step <= bottom)
+            g.drawString(font, TextInput.literal(tr("inspection.truncated").getString()), left, y, 0xffce70);
+    }
+
+    private List<String> inspectionWrap(String text, int limit) {
+        var result = new ArrayList<String>();
+        int start = 0;
+        while (start < text.length() && result.size() < limit) {
+            int end = start;
+            while (end < text.length()) {
+                int next = end + Character.charCount(text.codePointAt(end));
+                if (font.width(TextInput.literal(text.substring(start, next))) > formWidth - 2) break;
+                end = next;
+            }
+            if (end == start) break;
+            result.add(text.substring(start, end));
+            start = end;
+        }
+        return result;
+    }
+
+    private static String inspectionValue(String value, boolean located, boolean rank) {
+        return !located ? tr("inspection.unparsed").getString()
+                : value.isBlank() ? tr(rank ? "inspection.none" : "inspection.empty").getString() : value;
     }
 
     boolean isLegacyBox(EditBox box) {
@@ -360,11 +352,43 @@ final class SettingsScreen extends Screen {
     @Override
     public void setFocused(GuiEventListener listener) {
         // A page/navigation button can rebuild the widgets before mouse dispatch tries to focus it.
-        if (listener == null || children().contains(listener)) super.setFocused(listener);
+        if (listener == null || children().contains(listener)) {
+            if (listener != spaceActivatedColorBox) spaceActivatedColorBox = null;
+            super.setFocused(listener);
+        }
+    }
+
+    @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        // GLFW sends SPACE's printable character independently of the consumed button key event.
+        // Keep held-key repeats out of the editor too, but only for this color action's activation.
+        if (keyCode == 32 && spaceActivatedColorBox != null && getFocused() == spaceActivatedColorBox) return true;
+        spaceActivatedColorBox = null;
+        GuiEventListener previous = getFocused();
+        boolean handled = super.keyPressed(keyCode, scanCode, modifiers);
+        if (handled && keyCode == 32 && previous instanceof InsertSectionButton insert && insert.colorCode
+                && getFocused() == insert.box) spaceActivatedColorBox = insert.box;
+        return handled;
+    }
+
+    @Override
+    public boolean charTyped(char codePoint, int modifiers) {
+        if (spaceActivatedColorBox != null) {
+            if (codePoint == ' ' && getFocused() == spaceActivatedColorBox) return true;
+            spaceActivatedColorBox = null;
+        }
+        return super.charTyped(codePoint, modifiers);
+    }
+
+    @Override
+    public boolean keyReleased(int keyCode, int scanCode, int modifiers) {
+        if (keyCode == 32) spaceActivatedColorBox = null;
+        return super.keyReleased(keyCode, scanCode, modifiers);
     }
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
+        spaceActivatedColorBox = null;
         if (!super.mouseClicked(mouseX, mouseY, button)) return false;
         // ContainerEventHandler focuses the clicked button after onPress; leave its editor focused instead.
         if (getFocused() instanceof InsertSectionButton insert) setFocused(insert.box);
@@ -389,7 +413,7 @@ final class SettingsScreen extends Screen {
 
     private void add() {
         if (page == Page.SERVERS) {
-            servers.add(new ServerDraft("", "", ""));
+            servers.add(new ServerDraft(""));
             select(servers.size() - 1);
         } else if (page == Page.TAGS) {
             tags.add(new TagDraft("", "", "", ""));
@@ -472,10 +496,12 @@ final class SettingsScreen extends Screen {
     }
 
     private EditBox legacyField(String name, int y, String value, int maxLength, Consumer<String> update) {
-        Component caption = tr("button.insert_section", String.valueOf(TextInput.SECTION_SIGN));
+        boolean colorCode = name.equals("name_color");
+        Component caption = colorCode ? tr("button.edit_name_color") : tr("button.insert_section", String.valueOf(TextInput.FORMAT_MARKER));
         int buttonWidth = Math.min(formWidth / 3, font.width(TextInput.literal(caption.getString())) + 12);
         EditBox box = field(name, y, value, maxLength, update, buttonWidth + GAP);
-        addRenderableWidget(new InsertSectionButton(left + formWidth - buttonWidth, y, buttonWidth, caption, box));
+        literalTooltip(box, tr("help." + name));
+        addRenderableWidget(new InsertSectionButton(left + formWidth - buttonWidth, y, buttonWidth, caption, box, colorCode));
         return box;
     }
 
@@ -535,13 +561,8 @@ final class SettingsScreen extends Screen {
         var addresses = new HashSet<String>();
         for (int i = 0; i < servers.size(); i++) {
             ServerDraft draft = servers.get(i);
-            if (!draft.searchName.equals(draft.searchInput)) {
-                showServerError(i, "search_not_armed");
-                return;
-            }
-            if (draft.pendingScope != null && !draft.pendingScope.equals(ServerNameMatches.scope(minecraft))) {
-                draft.clearMatch();
-                showServerError(i, "candidate_expired");
+            if (!ServerChatFormat.validSelfDisplayName(draft.displayName)) {
+                showServerError(i, "invalid_self_display_name");
                 return;
             }
             ServerChatFormat format;
@@ -603,17 +624,16 @@ final class SettingsScreen extends Screen {
         }
         boolean loadFailed = store.loadError() != null;
         Component heading = loadFailed && status != null ? tr("load_error") : title;
-        center(g, heading, width / 2, 4, formWidth, heading == title ? 0xffffff : 0xff8080);
+        int headingWidth = diagnosticButton == null ? formWidth : Math.max(0, formWidth - diagnosticButton.getWidth() - GAP);
+        center(g, heading, left + headingWidth / 2, 4, headingWidth, heading == title ? 0xffffff : 0xff8080);
         if (page == Page.SERVERS) {
-            Component step = servers.isEmpty() ? tr("servers_empty") : tr("position", serverIndex + 1, servers.size());
-            center(g, step, width / 2, 55, formWidth, 0xa0a0a0);
-            if (servers.isEmpty()) {
-                center(g, Component.literal(ServerChatFormat.RANK_EXAMPLE), width / 2, height - 64, formWidth, 0xe0e0e0);
-                center(g, tr("servers_scope"), width / 2, height - 51, formWidth, 0xa0a0a0);
-            }
+            Component step = servers.isEmpty() ? tr("empty_list") : tr("position", serverIndex + 1, servers.size());
+            drawLine(g, step, left + 2, 60, formWidth / 2 - GAP, 0xa0a0a0);
+            renderInspection(g);
         } else if (page == Page.TAGS) {
             Component step = tags.isEmpty() ? tr("empty_list") : tr("position", tagIndex + 1, tags.size());
-            center(g, step, width / 2, 62, formWidth, 0xa0a0a0);
+            drawLine(g, step, left + 2, 61, formWidth / 2 - GAP, 0xa0a0a0);
+            selfTagButton.active = ChatPresenter.detectedSelf() != null;
         } else {
             center(g, tr("rule_page", rulePage() + 1, pageCount()), width / 2, 61,
                     formWidth - 2 * (PAGE_BUTTON_WIDTH + GAP), 0xe0e0e0);
@@ -631,11 +651,204 @@ final class SettingsScreen extends Screen {
             }
         }
         boolean badNameColor = nameColorBox != null && !Settings.isValidNameColor(tags.get(tagIndex).nameColor);
+        boolean editableOverflow = page == Page.TAGS && !tags.isEmpty() && tags.get(tagIndex).editableOverflow();
         Component note = status != null ? status : loadFailed ? tr("load_error") : badNameColor ? tr("invalid_name_color")
-                : page == Page.RULES ? tr("order_hint") : null;
+                : editableOverflow ? tr("format_edit_overflow", Settings.MAX_AFFIX) : page == Page.RULES ? tr("order_hint") : null;
         int color = status != null ? (statusError ? 0xff8080 : 0x90e890) : loadFailed || badNameColor ? 0xff8080 : 0xa0a0a0;
         if (note != null) center(g, note, width / 2, height - 36, formWidth, color);
+        // All widgets (including their normal WidgetTooltipHolder scheduling) have rendered already.
+        // Override only these settings hints with raw sequences; previews/chat semantics remain unchanged.
+        renderLiteralHint();
     }
+
+    private void literalTooltip(AbstractWidget widget, Component text) {
+        widget.setTooltip(Tooltip.create(text)); // Keep vanilla narration; Tooltip's constructor is private.
+        literalHints.add(new LiteralHint(widget, text));
+    }
+
+    private void renderLiteralHint() {
+        LiteralHint chosen = null;
+        for (LiteralHint hint : literalHints) {
+            if (hint.widget().visible && hint.widget().isHovered()) { chosen = hint; break; }
+        }
+        boolean hoveredOther = children().stream().anyMatch(child -> child instanceof AbstractWidget widget
+                && widget.visible && widget.isHovered());
+        if (chosen == null && !hoveredOther && minecraft.getLastInputType().isKeyboard()) {
+            for (LiteralHint hint : literalHints) {
+                if (hint.widget().visible && hint.widget().isFocused()) { chosen = hint; break; }
+            }
+        }
+        if (chosen != null) {
+            var widget = chosen.widget();
+            ClientTooltipPositioner positioner = !widget.isHovered() && widget.isFocused() && minecraft.getLastInputType().isKeyboard()
+                    ? new BelowOrAboveWidgetTooltipPositioner(widget.getRectangle()) : new MenuTooltipPositioner(widget.getRectangle());
+            setTooltipForNextRenderPass(literalHintLines(chosen.text().getString(), Math.min(170, width - 16), font::width), positioner, true);
+        }
+    }
+
+    /** Literal wrapping with raw Font metrics, never Font.split(Component) which interprets section codes. */
+    static List<FormattedCharSequence> literalHintLines(String text, int width, ToIntFunction<FormattedCharSequence> measure) {
+        var lines = new ArrayList<FormattedCharSequence>();
+        int start = 0;
+        while (start < text.length()) {
+            int end = start, space = -1;
+            while (end < text.length() && text.charAt(end) != '\n') {
+                int next = end + Character.charCount(text.codePointAt(end));
+                if (end > start && measure.applyAsInt(TextInput.literal(text.substring(start, next))) > width) break;
+                if (Character.isWhitespace(text.codePointAt(end))) space = end;
+                end = next;
+            }
+            if (end < text.length() && text.charAt(end) != '\n' && space > start) end = space;
+            lines.add(TextInput.literal(text.substring(start, end)));
+            start = end;
+            if (start < text.length() && Character.isWhitespace(text.codePointAt(start))) start += Character.charCount(text.codePointAt(start));
+        }
+        return List.copyOf(lines);
+    }
+
+    /** In narrow/translated buttons, retain the preferred formatting marker in the caption. */
+    static String literalButtonCaption(String text, int width, ToIntFunction<FormattedCharSequence> measure) {
+        if (measure.applyAsInt(TextInput.literal(text)) <= width) return text;
+        String tail = "… " + TextInput.FORMAT_MARKER;
+        int end = text.indexOf(TextInput.FORMAT_MARKER);
+        if (end < 0) end = text.length();
+        while (end > 0 && measure.applyAsInt(TextInput.literal(text.substring(0, end) + tail)) > width) {
+            end = text.offsetByCodePoints(end, -1);
+        }
+        return measure.applyAsInt(TextInput.literal(tail)) > width ? String.valueOf(TextInput.FORMAT_MARKER) : text.substring(0, end) + tail;
+    }
+
+    /** Called only for the dedicated editable two-character name-color field, after screen focus is restored. */
+    static void prepareNameColor(EditBox box) {
+        if (!box.canConsumeInput()) return;
+        String value = box.getValue();
+        if (!value.isEmpty() && FormatCodes.isValidNameColor(value)) {
+            // Includes legacy section-sign colors: keep the code, rewrite only this validated token.
+            box.setValue(FormatCodes.toEditable(value));
+            value = box.getValue();
+        } else if (!value.startsWith(String.valueOf(TextInput.FORMAT_MARKER)) || value.equals("&&")) {
+            box.setValue(String.valueOf(TextInput.FORMAT_MARKER));
+            value = box.getValue();
+        }
+        box.setCursorPosition(1);
+        box.setHighlightPos(value.length()); // Existing second character is selected for replacement.
+    }
+
+    /** Navigation alone waits for SPACE release. Its printable GLFW event stays on the old
+     * button-only focus, never the parent's auto-focused editor. Existing editor input is untouched. */
+    private static final class NavigationButton extends Button {
+        private boolean space;
+        NavigationButton(int x, int y, int width, int height, Component label, Runnable action) {
+            super(x, y, width, height, label, button -> action.run(), DEFAULT_NARRATION);
+        }
+        @Override
+        public boolean keyPressed(int key, int scan, int modifiers) {
+            if (key == 32 && active && visible) { space = true; return true; }
+            return super.keyPressed(key, scan, modifiers);
+        }
+        @Override
+        public void setFocused(boolean focused) {
+            if (!focused) space = false;
+            super.setFocused(focused);
+        }
+        @Override
+        public boolean keyReleased(int key, int scan, int modifiers) {
+            if (key == 32 && space) {
+                space = false;
+                if (isFocused() && active && visible) onPress();
+                return true;
+            }
+            return super.keyReleased(key, scan, modifiers);
+        }
+    }
+
+    /** Read-only view. No draft conversion, save, reset control, identity or message history. */
+    private static final class DiagnosticScreen extends Screen {
+        private final SettingsScreen parent;
+        private final int previousCandidateIndex;
+        private ChatPresenter.DiagnosticSnapshot snapshot;
+        private int offset;
+        private Button previous, next;
+        DiagnosticScreen(SettingsScreen parent) {
+            super(tr("diagnostics.title"));
+            this.parent = parent;
+            previousCandidateIndex = parent.candidateIndex;
+        }
+        @Override
+        protected void init() {
+            snapshot = ChatPresenter.Diagnostics.snapshot();
+            int w = Math.max(0, Math.min(600, width - 12));
+            int left = (width - w) / 2;
+            int gap = Math.min(4, w / 3);
+            int cell = Math.max(0, (w - 2 * gap) / 3);
+            int y = Math.max(0, height - 22);
+            previous = addRenderableWidget(Button.builder(tr("button.prev_page"), b -> turn(-1))
+                    .bounds(left, y, cell, 18).build());
+            next = addRenderableWidget(Button.builder(tr("button.next_page"), b -> turn(1))
+                    .bounds(left + cell + gap, y, cell, 18).build());
+            addRenderableWidget(new NavigationButton(left + 2 * (cell + gap), y,
+                    Math.max(0, w - 2 * (cell + gap)), 18, tr("button.diagnostics_back"), this::onClose));
+            updateButtons();
+        }
+        private int rows() { return Math.max(0, (height - 44) / Math.max(1, font.lineHeight)); }
+        private List<FormattedCharSequence> lines() {
+            int w = Math.max(1, Math.min(600, width - 12));
+            var result = new ArrayList<FormattedCharSequence>();
+            result.addAll(font.split(tr(snapshot.connected() ? "diagnostics.connected" : "diagnostics.disconnected"), w));
+            result.addAll(font.split(tr("diagnostics.live_rules", snapshot.enabledRules()), w));
+            result.addAll(font.split(tr("diagnostics.coverage"), w));
+            result.addAll(font.split(tr("diagnostics.privacy"), w));
+            for (var route : ChatPresenter.Route.values()) {
+                result.addAll(font.split(tr("diagnostics.route." + id(route)), w));
+                result.addAll(font.split(tr("diagnostics.entries", snapshot.entries(route)), w));
+                result.addAll(font.split(tr("diagnostics.last", tr("diagnostics.reason." + id(snapshot.last(route)))), w));
+                for (var reason : ChatPresenter.Reason.values()) {
+                    if (reason == ChatPresenter.Reason.NOT_OBSERVED) continue;
+                    // Put every full decimal counter on its own wrapped line; never truncate 19 digits.
+                    result.addAll(font.split(tr("diagnostics.reason." + id(reason)), w));
+                    result.addAll(font.split(Component.literal(Long.toString(snapshot.count(route, reason))), w));
+                }
+            }
+            return result;
+        }
+        private void turn(int direction) {
+            offset = Math.max(0, offset + direction * Math.max(1, rows()));
+            updateButtons();
+        }
+        private void updateButtons() {
+            int size = lines().size(), step = Math.max(1, rows());
+            offset = Math.min(offset, Math.max(0, ((size - 1) / step) * step));
+            previous.active = offset > 0 && rows() > 0;
+            next.active = offset + step < size && rows() > 0;
+        }
+        @Override
+        public void tick() {
+            super.tick();
+            snapshot = ChatPresenter.Diagnostics.snapshot();
+            updateButtons();
+        }
+        @Override
+        public void onClose() {
+            minecraft.setScreen(parent); // SAME instance, draft models and selected indices survive.
+            parent.candidateIndex = Math.min(previousCandidateIndex, Math.max(0, parent.candidates.size() - 1));
+            if (parent.candidateButton != null) parent.updateMatchWidgets();
+            // Rebuilt widgets may auto-focus a text field. Navigation must not type into it.
+            parent.setFocused(parent.diagnosticButton);
+        }
+        @Override
+        public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
+            super.render(g, mouseX, mouseY, partialTick);
+            int w = Math.max(1, Math.min(600, width - 12)), left = (width - w) / 2;
+            if (height >= 44) {
+                g.drawCenteredString(font, Language.getInstance().getVisualOrder(font.substrByWidth(title, w)), width / 2, 4, 0xffffff);
+                var lines = lines();
+                for (int i = 0; i < rows() && offset + i < lines.size(); i++)
+                    g.drawString(font, lines.get(offset + i), left, 20 + i * font.lineHeight, 0xe0e0e0);
+            }
+        }
+    }
+
+    private record LiteralHint(AbstractWidget widget, Component text) {}
 
     private void drawLine(GuiGraphics g, Component text, int x, int y, int w, int color) {
         g.drawString(font, Language.getInstance().getVisualOrder(font.substrByWidth(text, w - 1)), x, y, color);
@@ -680,20 +893,23 @@ final class SettingsScreen extends Screen {
 
     private final class InsertSectionButton extends Button {
         private final EditBox box;
+        private final boolean colorCode;
 
-        InsertSectionButton(int x, int y, int width, Component caption, EditBox box) {
+        InsertSectionButton(int x, int y, int width, Component caption, EditBox box, boolean colorCode) {
             super(x, y, width, CONTROL_HEIGHT, caption, button -> {
                 SettingsScreen.this.setFocused(box);
-                box.charTyped(TextInput.SECTION_SIGN, 0);
+                if (colorCode) prepareNameColor(box);
+                else box.charTyped(TextInput.FORMAT_MARKER, 0);
             }, DEFAULT_NARRATION);
             this.box = box;
-            setTooltip(Tooltip.create(tr("help.insert_section")));
+            this.colorCode = colorCode;
+            literalTooltip(this, tr(colorCode ? "help.edit_name_color" : "help.insert_section"));
         }
 
         @Override
         public void renderString(GuiGraphics graphics, Font font, int color) {
-            // The normal Component renderer interprets (and hides) the section sign as legacy formatting.
-            String caption = font.plainSubstrByWidth(getMessage().getString(), getWidth() - 4);
+            // Retain the existing literal renderer; only clipping/measurement changes here, not the global font.
+            String caption = literalButtonCaption(getMessage().getString(), getWidth() - 4, font::width);
             graphics.drawCenteredString(font, TextInput.literal(caption), getX() + getWidth() / 2,
                     getY() + (getHeight() - font.lineHeight) / 2 + 1, color);
         }
@@ -720,45 +936,51 @@ final class SettingsScreen extends Screen {
     private enum Page { RULES, TAGS, SERVERS }
 
     private static final class ServerDraft {
-        String address, template, alias;
-        String searchInput = "", searchName = "", matchedName = "";
-        UUID matchOwner;
-        ServerNameMatches.Scope pendingScope;
+        String address;
+        final ServerChatFormat original;
+        String displayName;
+        boolean enableCompatibility;
 
-        ServerDraft(String address, String template, String alias) {
+        ServerDraft(String address) {
+            original = null;
             this.address = address;
-            this.template = template;
-            this.alias = alias;
+            displayName = "";
         }
 
         ServerDraft(ServerChatFormat f) {
-            this(f.address(), f.template(), f.alias());
-            searchInput = searchName = f.searchName();
-            matchedName = f.matchedName();
-            matchOwner = f.matchOwner();
+            original = f;
+            address = f.address();
+            displayName = f.selfDisplayName() == null ? "" : f.selfDisplayName();
         }
 
-        void setAddress(String value) {
-            if (!java.util.Objects.equals(ServerChatFormat.addressKey(address), ServerChatFormat.addressKey(value))) clearMatch();
-            address = value;
+        ServerChatFormat value() {
+            if (original == null)
+                return new ServerChatFormat(address, "{name}: {message}", "", "", "", null, false, true, "", displayName);
+            if (!enableCompatibility && address.equals(original.address())
+                    && displayName.equals(original.selfDisplayName() == null ? "" : original.selfDisplayName())) return original;
+            return new ServerChatFormat(address, original.template(), original.alias(), original.searchName(), original.matchedName(),
+                    original.matchOwner(), original.looseSelfAuthor(), original.autoLayout(), original.autoLoginName(), displayName);
         }
+    }
 
-        void clearMatch() {
-            matchedName = "";
-            matchOwner = null;
-            pendingScope = null;
-        }
-
-        ServerChatFormat value() { return new ServerChatFormat(address, template, alias, searchName, matchedName, matchOwner); }
+    /** Do not let EditBox.setValue truncate an expanded escape representation on open. */
+    static String editableValue(String value, int limit) {
+        String editable = FormatCodes.toEditable(value);
+        return editable.length() <= limit ? editable : value;
     }
 
     private static final class TagDraft {
         String account, prefix, suffix, nameColor;
         TagDraft(String account, String prefix, String suffix, String nameColor) {
             this.account = account;
-            this.prefix = prefix;
-            this.suffix = suffix;
-            this.nameColor = nameColor;
+            this.prefix = editableValue(prefix, Settings.MAX_AFFIX);
+            this.suffix = editableValue(suffix, Settings.MAX_AFFIX);
+            this.nameColor = editableValue(nameColor, Settings.MAX_NAME_COLOR);
+        }
+        boolean editableOverflow() {
+            return FormatCodes.toEditable(prefix).length() > Settings.MAX_AFFIX
+                    || FormatCodes.toEditable(suffix).length() > Settings.MAX_AFFIX
+                    || FormatCodes.toEditable(nameColor).length() > Settings.MAX_NAME_COLOR;
         }
         Settings.Tag value() { return new Settings.Tag(account, prefix, suffix, nameColor); }
     }

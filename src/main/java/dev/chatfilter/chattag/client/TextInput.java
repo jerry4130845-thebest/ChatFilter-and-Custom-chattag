@@ -25,6 +25,7 @@ import org.lwjgl.glfw.GLFW;
 
 public final class TextInput {
     public static final char SECTION_SIGN = '\u00a7';
+    public static final char FORMAT_MARKER = '&';
 
     private TextInput() {}
 

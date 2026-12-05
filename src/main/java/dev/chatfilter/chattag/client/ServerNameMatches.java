@@ -2,6 +2,7 @@ package dev.chatfilter.chattag.client;
 
 import com.mojang.authlib.GameProfile;
 import dev.chatfilter.chattag.core.ServerChatFormat;
+import dev.chatfilter.chattag.core.Settings;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.PlayerInfo;
@@ -12,6 +13,7 @@ import net.minecraft.world.scores.PlayerTeam;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.UUID;
@@ -25,8 +27,8 @@ public final class ServerNameMatches {
     private ServerNameMatches() {}
 
     record Scope(String address, UUID connection, UUID owner) {}
-    record Query(String template, String searchName) {
-        Query(ServerChatFormat format) { this(format.template(), format.searchName()); }
+    record Query(String template, String searchName, boolean looseSelfAuthor) {
+        Query(ServerChatFormat format) { this(format.template(), format.searchName(), format.looseSelfAuthor()); }
     }
     record Candidate(String name, String title, boolean selectable, int rank) {}
     record Name(int start, int end) {}
@@ -34,7 +36,8 @@ public final class ServerNameMatches {
     static Scope scope(Minecraft minecraft) {
         ClientPacketListener connection = minecraft.getConnection();
         String address = ServerChatTags.currentAddress(minecraft);
-        if (address == null || connection == null || connection.getLocalGameProfile().getId() == null) return null;
+        if (address == null || connection == null || connection.getId() == null
+                || !validProfile(connection.getLocalGameProfile())) return null;
         return new Scope(address, connection.getId(), connection.getLocalGameProfile().getId());
     }
 
@@ -49,7 +52,7 @@ public final class ServerNameMatches {
         Scope scope = scope(minecraft);
         var format = active(scope);
         OBSERVATIONS.use(scope, format);
-        if (format == null || !scope.owner().equals(profile.getId()) || ServerChatTags.excluded(bound)) return;
+        if (format == null || !validProfile(profile) || !scope.owner().equals(profile.getId()) || ServerChatTags.excluded(bound)) return;
         String title = LegacyText.candidateTitle(bound.name(), bound.chatType().value().chat().style());
         OBSERVATIONS.add(candidate(format, profile.getName(), project(format, title), title, true));
     }
@@ -106,11 +109,60 @@ public final class ServerNameMatches {
         return start < 0 ? null : new Name(start, start + target.length());
     }
 
+    /** One complete login word, outside titles; offsets are into the original UTF-16 author slot. */
+    static Name selfName(CharSequence slot, String account) {
+        if (slot == null || slot.length() > ServerChatFormat.MAX_ALIAS || !Settings.isAccountName(account)
+                || slot.codePoints().anyMatch(c -> c == '§' || c == 0x2028 || c == 0x2029
+                || Character.isISOControl(c) || Character.getType(c) == Character.FORMAT
+                || Character.getType(c) == Character.SURROGATE)) return null;
+        int start = LegacyText.visibleNameStart(slot, account);
+        return start < 0 ? null : new Name(start, start + account.length());
+    }
+
+    static boolean validProfile(GameProfile profile) {
+        return profile != null && profile.getId() != null && Settings.isAccountName(profile.getName());
+    }
+
+    /** Nonempty direct-mode input constrains the connection login; it is never identity on its own. */
+    static boolean loginMatches(ServerChatFormat format, GameProfile local) {
+        return validProfile(local) && (format.searchName().isEmpty()
+                || format.searchName().equalsIgnoreCase(local.getName()));
+    }
+
+    /** Packet-backed peers only; never search a message body or reuse observations from another connection. */
+    static boolean selfConflict(ServerChatFormat format, GameProfile local, Collection<PlayerInfo> players,
+                                String slot, Minecraft minecraft) {
+        if (!validProfile(local) || players == null || selfName(slot, local.getName()) == null) return true;
+        var ids = new java.util.HashSet<UUID>();
+        var accounts = new java.util.HashSet<String>();
+        for (PlayerInfo player : players) {
+            GameProfile other = player == null ? null : player.getProfile();
+            if (!validProfile(other) || !ids.add(other.getId())
+                    || !accounts.add(other.getName().toLowerCase(java.util.Locale.ROOT))) return true;
+            if (local.getId().equals(other.getId())) {
+                if (!local.getName().equalsIgnoreCase(other.getName())) return true;
+                continue;
+            }
+            if (local.getName().equalsIgnoreCase(other.getName()) || LegacyText.containsAccountWord(slot, other.getName())) return true;
+            Component display = minecraft == null ? player.getTabListDisplayName() : tabDisplay(minecraft, player);
+            String title = LegacyText.candidateTitle(display, Style.EMPTY);
+            if (title == null) {
+                if (display != null) return true;
+                continue;
+            }
+            String projected = project(format, title);
+            if (slot.equalsIgnoreCase(title) || LegacyText.containsAccountWord(title, local.getName())
+                    || (projected != null && (slot.equalsIgnoreCase(projected)
+                    || selfName(projected, local.getName()) != null))) return true;
+        }
+        return false;
+    }
+
     static Candidate candidate(ServerChatFormat format, String account, String slot, String title, boolean identified) {
         if (slot == null || title == null || !format.acceptsName(slot)) return null;
         boolean target = LegacyText.visibleNameStart(slot, format.searchName()) >= 0;
         if (!identified && !target) return null;
-        Name name = baseName(slot, account, format.searchName());
+        Name name = format.looseSelfAuthor() ? selfName(slot, account) : baseName(slot, account, format.searchName());
         boolean selectable = name != null;
         int rank = (selectable ? 16 : 0) + (target ? 8 : 0) + (identified ? 4 : 0)
                 + (name != null && title.length() > name.end() - name.start() ? 6 : 0);

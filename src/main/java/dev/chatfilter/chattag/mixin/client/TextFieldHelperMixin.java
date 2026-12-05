@@ -16,7 +16,7 @@ abstract class TextFieldHelperMixin {
 
     @Inject(method = "keyPressed(I)Z", at = @At("HEAD"), cancellable = true)
     private void chatfilter$insertSignShortcut(int keyCode, CallbackInfoReturnable<Boolean> cir) {
-        if (TextInput.isSignInsertShortcut(keyCode)) cir.setReturnValue(this.charTyped(TextInput.SECTION_SIGN));
+        if (TextInput.isSignInsertShortcut(keyCode)) cir.setReturnValue(this.charTyped(TextInput.FORMAT_MARKER));
     }
 
     @Redirect(method = "charTyped(C)Z", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/StringUtil;isAllowedChatCharacter(C)Z"))

@@ -14,7 +14,7 @@ abstract class MultiLineEditBoxMixin {
     private void chatfilter$insertShortcut(int keyCode, int scanCode, int modifiers, CallbackInfoReturnable<Boolean> cir) {
         if (!TextInput.isInsertShortcut(keyCode, modifiers) || !TextInput.multiline()) return;
         MultiLineEditBox box = (MultiLineEditBox) (Object) this;
-        if (box.isActive() && box.charTyped(TextInput.SECTION_SIGN, modifiers)) cir.setReturnValue(true);
+        if (box.isActive() && box.charTyped(TextInput.FORMAT_MARKER, modifiers)) cir.setReturnValue(true);
     }
 
     @Redirect(method = "charTyped(CI)Z", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/StringUtil;isAllowedChatCharacter(C)Z"))

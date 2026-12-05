@@ -23,7 +23,6 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.UUID;
@@ -53,11 +52,15 @@ abstract class ChatListenerMixin {
         if (message.sender().equals(profile.getId())) ServerNameMatches.observePlayer(minecraft, profile, bound);
     }
 
-    @ModifyArg(method = "handleSystemMessage(Lnet/minecraft/network/chat/Component;Z)V",
+    @WrapOperation(method = "handleSystemMessage(Lnet/minecraft/network/chat/Component;Z)V",
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/components/ChatComponent;addMessage(Lnet/minecraft/network/chat/Component;)V"),
-            index = 0, require = 1, allow = 1)
-    private Component chatfilter$systemHud(Component displayed) {
-        return ServerChatTags.present(minecraft, displayed, null);
+            require = 1, allow = 1)
+    private void chatfilter$systemHud(ChatComponent hud, Component displayed, Operation<Void> original) {
+        ClientPacketListener connection = minecraft.getConnection();
+        ChatPresenter.beginInspection(connection);
+        var presentation = ServerChatTags.prepare(minecraft, displayed, null);
+        if (presentation.component() != null) original.call(hud, presentation.component());
+        ChatPresenter.commitInspection(connection, presentation);
     }
 
     @WrapOperation(method = "handleDisguisedChatMessage(Lnet/minecraft/network/chat/Component;Lnet/minecraft/network/chat/ChatType$Bound;)V",
@@ -82,10 +85,16 @@ abstract class ChatListenerMixin {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/components/ChatComponent;addMessage(Lnet/minecraft/network/chat/Component;)V"),
             require = 1, allow = 1)
     private void chatfilter$disguisedHud(ChatComponent hud, Component displayed, Operation<Void> original, ChatType.Bound bound) {
+        ClientPacketListener connection = null;
+        ChatPresenter.Presentation presentation = null;
         if (chatfilter$disguisedConnection != null && chatfilter$disguisedConnection == minecraft.getConnection()) {
-            displayed = ServerChatTags.present(minecraft, displayed, bound);
+            connection = minecraft.getConnection();
+            ChatPresenter.beginInspection(connection);
+            presentation = ServerChatTags.prepare(minecraft, displayed, bound);
+            displayed = presentation.component();
         }
-        original.call(hud, displayed);
+        if (displayed != null) original.call(hud, displayed);
+        if (presentation != null) ChatPresenter.commitInspection(connection, presentation);
     }
 
     @WrapOperation(method = "handlePlayerChatMessage(Lnet/minecraft/network/chat/PlayerChatMessage;Lcom/mojang/authlib/GameProfile;Lnet/minecraft/network/chat/ChatType$Bound;)V",
@@ -123,8 +132,10 @@ abstract class ChatListenerMixin {
         }
         var localId = connection.getLocalGameProfile().getId();
         LocalChatStyle localStyle = connection instanceof LocalChatStyle.Access access ? access.chatfilter$localChatStyle() : null;
-        Component result = ChatPresenter.present(ClientFeatures.settings(), bound, message, profile, localId, displayed,
+        ChatPresenter.beginInspection(connection);
+        var presentation = ChatPresenter.prepare(ClientFeatures.settings(), bound, message, profile, localId, displayed,
                 localStyle, chatfilter$displayToken);
-        if (result != null) original.call(hud, result, signature, tag);
+        if (presentation.component() != null) original.call(hud, presentation.component(), signature, tag);
+        ChatPresenter.commitInspection(connection, presentation);
     }
 }
