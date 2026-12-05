@@ -25,6 +25,7 @@ public final class ServerChatFormat {
     private final boolean autoLayout;
     private final String autoLoginName;
     private final String selfDisplayName; // null = legacy behavior; empty = compatibility without text self decoration.
+    private final AutoGgSettings autoGg;
 
     public ServerChatFormat(String address, String template, String alias) {
         this(address, template, alias, "", "", null);
@@ -48,6 +49,14 @@ public final class ServerChatFormat {
     public ServerChatFormat(String address, String template, String alias, String searchName, String matchedName,
                             UUID matchOwner, boolean looseSelfAuthor, boolean autoLayout, String autoLoginName,
                             String selfDisplayName) {
+        this(address, template, alias, searchName, matchedName, matchOwner, looseSelfAuthor, autoLayout, autoLoginName,
+                selfDisplayName, AutoGgSettings.DEFAULTS);
+    }
+
+    public ServerChatFormat(String address, String template, String alias, String searchName, String matchedName,
+                            UUID matchOwner, boolean looseSelfAuthor, boolean autoLayout, String autoLoginName,
+                            String selfDisplayName, AutoGgSettings autoGg) {
+        this.autoGg = Objects.requireNonNull(autoGg);
         if (selfDisplayName != null && !validSelfDisplayName(selfDisplayName))
             throw new IllegalArgumentException("invalid self display name");
         this.selfDisplayName = selfDisplayName;
@@ -93,6 +102,33 @@ public final class ServerChatFormat {
     public boolean autoLayout() { return autoLayout; }
     public String autoLoginName() { return autoLoginName; }
     public String selfDisplayName() { return selfDisplayName; }
+    public AutoGgSettings autoGg() { return autoGg; }
+
+    /** A single complete visible line; only that line, never the pasted sample, is saved. */
+    public record AutoGgSettings(boolean enabled, String triggerLine, int delaySeconds) {
+        public static final int MAX_TRIGGER_LENGTH = 256;
+        public static final int MAX_DELAY = 30;
+        public static final AutoGgSettings DEFAULTS = new AutoGgSettings(false, "", 2);
+
+        public AutoGgSettings {
+            if (triggerLine == null || triggerLine.codePoints().anyMatch(AutoGgSettings::invalidTriggerCharacter))
+                throw new IllegalArgumentException("invalid Auto GG trigger line");
+            triggerLine = triggerLine.strip();
+            if (triggerLine.length() > MAX_TRIGGER_LENGTH || (enabled && triggerLine.codePoints().allMatch(ServerChatFormat::space)))
+                throw new IllegalArgumentException("invalid Auto GG trigger line");
+            if (delaySeconds < 0 || delaySeconds > MAX_DELAY) throw new IllegalArgumentException("invalid Auto GG delay");
+        }
+
+        public static boolean validTriggerLine(String line) {
+            return line != null && !line.codePoints().anyMatch(AutoGgSettings::invalidTriggerCharacter)
+                    && line.strip().length() <= MAX_TRIGGER_LENGTH && !line.codePoints().allMatch(ServerChatFormat::space);
+        }
+
+        private static boolean invalidTriggerCharacter(int c) {
+            return Character.isISOControl(c) || c == 0x2028 || c == 0x2029 || c == '§'
+                    || Character.getType(c) == Character.SURROGATE;
+        }
+    }
 
     public static boolean validSelfDisplayName(String name) {
         return name != null && (name.isEmpty() || slotText(name, MAX_ALIAS));
@@ -110,11 +146,14 @@ public final class ServerChatFormat {
                 && template.equals(f.template) && alias.equals(f.alias) && searchName.equals(f.searchName)
                 && matchedName.equals(f.matchedName) && Objects.equals(matchOwner, f.matchOwner)
                 && looseSelfAuthor == f.looseSelfAuthor && autoLayout == f.autoLayout && autoLoginName.equals(f.autoLoginName)
-                && Objects.equals(selfDisplayName, f.selfDisplayName);
+                && Objects.equals(selfDisplayName, f.selfDisplayName) && autoGg.equals(f.autoGg);
     }
 
     @Override
-    public int hashCode() { return Objects.hash(address, template, alias, searchName, matchedName, matchOwner, looseSelfAuthor, autoLayout, autoLoginName, selfDisplayName); }
+    public int hashCode() {
+        return Objects.hash(address, template, alias, searchName, matchedName, matchOwner, looseSelfAuthor,
+                autoLayout, autoLoginName, selfDisplayName, autoGg);
+    }
 
     /** A local syntactic key, not a resolved address. In particular, no DNS/SRV or endpoint aliases. */
     public static String addressKey(String input) {

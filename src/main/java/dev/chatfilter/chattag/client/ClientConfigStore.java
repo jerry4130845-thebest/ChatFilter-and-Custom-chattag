@@ -10,6 +10,7 @@ import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 import dev.chatfilter.chattag.core.FilterBook;
 import dev.chatfilter.chattag.core.ServerChatFormat;
+import dev.chatfilter.chattag.core.ServerChatFormat.AutoGgSettings;
 import dev.chatfilter.chattag.core.Settings;
 
 import java.io.IOException;
@@ -23,6 +24,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 
 public final class ClientConfigStore {
@@ -34,7 +36,8 @@ public final class ClientConfigStore {
     private static final int NAME_MATCH_VERSION = 4;
     private static final int LOOSE_SELF_VERSION = 5;
     private static final int AUTO_LAYOUT_VERSION = 6;
-    private static final int VERSION = 7;
+    private static final int SELF_DISPLAY_VERSION = 7;
+    private static final int VERSION = 8;
     private final Path path;
     private volatile Settings settings = Settings.defaults();
     private byte[] baseline;
@@ -59,7 +62,8 @@ public final class ClientConfigStore {
         Path temp = Files.createTempFile(path.toAbsolutePath().getParent(), "chatfilter_chattag-", ".tmp");
         try {
             var formats = next.serverFormats().stream().map(FormatData::new).toList();
-            byte[] bytes = (GSON.toJson(new FileData(VERSION, next.rules(), next.tags(), formats)) + "\n")
+            int version = formats.stream().anyMatch(f -> f.autoGg() != null) ? VERSION : SELF_DISPLAY_VERSION;
+            byte[] bytes = (GSON.toJson(new FileData(version, next.rules(), next.tags(), formats)) + "\n")
                     .getBytes(StandardCharsets.UTF_8);
             if (bytes.length > MAX_BYTES) throw new IOException("Configuration exceeds size limit");
             Files.write(temp, bytes);
@@ -90,7 +94,8 @@ public final class ClientConfigStore {
             JsonElement version = data.isJsonObject() ? data.getAsJsonObject().get("version") : null;
             boolean legacy = new JsonPrimitive(LEGACY_VERSION).equals(version);
             boolean current = new JsonPrimitive(VERSION).equals(version);
-            boolean hasAutoLayout = current || new JsonPrimitive(AUTO_LAYOUT_VERSION).equals(version);
+            boolean hasSelfDisplay = current || new JsonPrimitive(SELF_DISPLAY_VERSION).equals(version);
+            boolean hasAutoLayout = hasSelfDisplay || new JsonPrimitive(AUTO_LAYOUT_VERSION).equals(version);
             boolean v5 = new JsonPrimitive(LOOSE_SELF_VERSION).equals(version);
             boolean hasNameMatches = hasAutoLayout || v5 || new JsonPrimitive(NAME_MATCH_VERSION).equals(version);
             boolean hasServerFormats = hasNameMatches || new JsonPrimitive(SERVER_FORMAT_VERSION).equals(version);
@@ -126,19 +131,22 @@ public final class ClientConfigStore {
                 for (JsonElement element : root.getAsJsonArray("serverFormats")) {
                     boolean hasLooseSelfAuthor = v5 && element.isJsonObject() && element.getAsJsonObject().has("looseSelfAuthor");
                     if (hasAutoLayout) {
-                        boolean hasDisplayName = current && element.isJsonObject() && element.getAsJsonObject().has("selfDisplayName");
-                        JsonObject f = hasDisplayName
-                                ? fields(element, "address", "template", "alias", "searchName", "matchedName",
-                                        "matchOwner", "looseSelfAuthor", "autoLayout", "autoLoginName", "selfDisplayName")
-                                : fields(element, "address", "template", "alias", "searchName", "matchedName",
-                                        "matchOwner", "looseSelfAuthor", "autoLayout", "autoLoginName");
+                        boolean hasDisplayName = hasSelfDisplay && element.isJsonObject()
+                                && element.getAsJsonObject().has("selfDisplayName");
+                        boolean hasAutoGg = current && element.isJsonObject() && element.getAsJsonObject().has("autoGg");
+                        var keys = new ArrayList<>(List.of("address", "template", "alias", "searchName", "matchedName",
+                                "matchOwner", "looseSelfAuthor", "autoLayout", "autoLoginName"));
+                        if (hasDisplayName) keys.add("selfDisplayName");
+                        if (hasAutoGg) keys.add("autoGg");
+                        JsonObject f = fields(element, keys.toArray(String[]::new));
                         String owner = text(f, "matchOwner");
                         java.util.UUID id = owner.isEmpty() ? null : java.util.UUID.fromString(owner);
                         if (id != null && !id.toString().equalsIgnoreCase(owner)) throw new IOException("Invalid match owner");
                         formats.add(new ServerChatFormat(text(f, "address"), text(f, "template"), text(f, "alias"),
                                 text(f, "searchName"), text(f, "matchedName"), id, bool(f, "looseSelfAuthor"),
                                 bool(f, "autoLayout"), text(f, "autoLoginName"),
-                                hasDisplayName ? text(f, "selfDisplayName") : null));
+                                hasDisplayName ? text(f, "selfDisplayName") : null,
+                                hasAutoGg ? autoGg(f.get("autoGg")) : AutoGgSettings.DEFAULTS));
                     } else if (hasNameMatches && element.isJsonObject() && element.getAsJsonObject().size() != 3) {
                         JsonObject f = hasLooseSelfAuthor
                                 ? fields(element, "address", "template", "alias", "searchName", "matchedName", "matchOwner", "looseSelfAuthor")
@@ -163,14 +171,14 @@ public final class ClientConfigStore {
     }
 
     private static JsonElement readValue(JsonReader reader, int depth, int maxEntries) throws IOException {
-        if (depth > 3) throw new IOException("Unexpected configuration nesting");
+        if (depth > 4) throw new IOException("Unexpected configuration nesting");
         return switch (reader.peek()) {
             case BEGIN_OBJECT -> {
                 var object = new JsonObject();
                 reader.beginObject();
                 while (reader.hasNext()) {
                     String key = reader.nextName();
-                    if (object.has(key) || object.size() >= 10) throw new IOException("Unexpected configuration key: " + key);
+                    if (object.has(key) || object.size() >= 11) throw new IOException("Unexpected configuration key: " + key);
                     int limit = depth == 0 ? switch (key) {
                         case "tags" -> Settings.MAX_TAGS;
                         case "serverFormats" -> Settings.MAX_SERVER_FORMATS;
@@ -193,16 +201,14 @@ public final class ClientConfigStore {
             }
             case BOOLEAN -> new JsonPrimitive(reader.nextBoolean());
             case STRING -> new JsonPrimitive(reader.nextString());
-            case NUMBER -> switch (reader.nextString()) {
-                case "1" -> new JsonPrimitive(LEGACY_VERSION);
-                case "2" -> new JsonPrimitive(WORD_LIST_VERSION);
-                case "3" -> new JsonPrimitive(SERVER_FORMAT_VERSION);
-                case "4" -> new JsonPrimitive(NAME_MATCH_VERSION);
-                case "5" -> new JsonPrimitive(LOOSE_SELF_VERSION);
-                case "6" -> new JsonPrimitive(AUTO_LAYOUT_VERSION);
-                case "7" -> new JsonPrimitive(VERSION);
-                default -> throw new IOException("Unexpected configuration number");
-            };
+            case NUMBER -> {
+                String number = reader.nextString();
+                if ((depth == 1 && number.matches("[1-8]"))
+                        || (depth == 4 && number.matches("0|[1-9][0-9]?"))) {
+                    yield new JsonPrimitive(Integer.parseInt(number));
+                }
+                throw new IOException("Unexpected configuration number");
+            }
             default -> throw new IOException("Unexpected configuration value");
         };
     }
@@ -221,6 +227,15 @@ public final class ClientConfigStore {
         return object.get(key).getAsString();
     }
 
+    private static AutoGgSettings autoGg(JsonElement element) throws IOException {
+        JsonObject settings = fields(element, "enabled", "triggerLine", "delaySeconds");
+        JsonElement delay = settings.get("delaySeconds");
+        if (!delay.isJsonPrimitive() || !delay.getAsJsonPrimitive().isNumber()) {
+            throw new IOException("Expected integer: delaySeconds");
+        }
+        return new AutoGgSettings(bool(settings, "enabled"), text(settings, "triggerLine"), delay.getAsInt());
+    }
+
     private static boolean bool(JsonObject object, String key) throws IOException {
         if (!object.get(key).isJsonPrimitive() || !object.getAsJsonPrimitive(key).isBoolean()) {
             throw new IOException("Expected boolean: " + key);
@@ -232,12 +247,13 @@ public final class ClientConfigStore {
                             java.util.List<FormatData> serverFormats) {}
     private record FormatData(String address, String template, String alias, String searchName,
                               String matchedName, String matchOwner, boolean looseSelfAuthor, boolean autoLayout,
-                              String autoLoginName, String selfDisplayName) {
+                              String autoLoginName, String selfDisplayName, AutoGgSettings autoGg) {
         FormatData(ServerChatFormat f) {
             // Gson omits null fields by default; explicit empty strings must remain present.
             this(f.address(), f.template(), f.alias(), f.searchName(), f.matchedName(),
                     f.matchOwner() == null ? "" : f.matchOwner().toString(), f.looseSelfAuthor(), f.autoLayout(),
-                    f.autoLoginName(), f.selfDisplayName());
+                    f.autoLoginName(), f.selfDisplayName(),
+                    AutoGgSettings.DEFAULTS.equals(f.autoGg()) ? null : f.autoGg());
         }
     }
 }

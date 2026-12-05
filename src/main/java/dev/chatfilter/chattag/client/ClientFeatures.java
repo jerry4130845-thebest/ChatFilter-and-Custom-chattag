@@ -4,10 +4,12 @@ import com.mojang.logging.LogUtils;
 import dev.chatfilter.chattag.ChatFilterClient;
 import dev.chatfilter.chattag.core.OutboundText;
 import dev.chatfilter.chattag.core.Settings;
+import net.minecraft.client.Minecraft;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforge.client.event.ClientChatEvent;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 import net.neoforged.neoforge.common.NeoForge;
 import org.slf4j.Logger;
@@ -27,6 +29,11 @@ public final class ClientFeatures {
         container.registerExtensionPoint(IConfigScreenFactory.class, factory);
         NeoForge.EVENT_BUS.addListener(EventPriority.LOWEST, ClientFeatures::sanitizeChat);
         NeoForge.EVENT_BUS.addListener(EventPriority.LOWEST, SelfNameTag::onRenderNameTag);
+        NeoForge.EVENT_BUS.addListener(ClientFeatures::onClientTick);
+    }
+
+    private static void onClientTick(ClientTickEvent.Post event) {
+        AutoGg.tick(Minecraft.getInstance());
     }
 
     public static Settings settings() {

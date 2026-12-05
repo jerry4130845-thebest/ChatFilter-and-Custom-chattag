@@ -10,7 +10,12 @@
     "MultilineTextFieldMixin",
     "TextFieldHelperMixin",
     "BookEditScreenMixin",
-    "ClientPacketListenerMixin"
+    "ClientPacketListenerMixin",
+    "SignRendererMixin",
+    "SignEditPreviewMixin",
+    "AnvilNamePreviewMixin",
+    "HeldItemNameMixin",
+    "ItemTooltipNameMixin"
   ],
   "injectors": {
     "defaultRequire": 1

@@ -5,6 +5,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Share;
 import com.llamalad7.mixinextras.sugar.ref.LocalRef;
 import com.mojang.authlib.GameProfile;
+import dev.chatfilter.chattag.client.AutoGg;
 import dev.chatfilter.chattag.client.LocalChatStyle;
 import dev.chatfilter.chattag.core.OutboundText;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -13,6 +14,7 @@ import net.minecraft.network.chat.ChatType;
 import net.minecraft.network.chat.PlayerChatMessage;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundPlayerChatPacket;
+import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.network.protocol.game.ServerboundChatPacket;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -32,6 +34,14 @@ abstract class ClientPacketListenerMixin implements LocalChatStyle.Access {
     @Override
     public LocalChatStyle chatfilter$localChatStyle() {
         return chatfilter$echoes;
+    }
+
+    @Inject(method = "handleSystemChat(Lnet/minecraft/network/protocol/game/ClientboundSystemChatPacket;)V",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/multiplayer/chat/ChatListener;handleSystemMessage(Lnet/minecraft/network/chat/Component;Z)V"),
+            require = 1, allow = 1)
+    private void chatfilter$observeAutoGg(ClientboundSystemChatPacket packet, CallbackInfo ci) {
+        // This call site is after the vanilla thread check and before chat presentation.
+        if (!packet.overlay()) AutoGg.observe((ClientPacketListener) (Object) this, packet.content());
     }
 
     @Inject(method = "sendChat(Ljava/lang/String;)V", at = @At("HEAD"))

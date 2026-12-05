@@ -4,12 +4,14 @@ import dev.chatfilter.chattag.core.FilterBook;
 import dev.chatfilter.chattag.core.FormatCodes;
 import dev.chatfilter.chattag.core.RuleEngine;
 import dev.chatfilter.chattag.core.ServerChatFormat;
+import dev.chatfilter.chattag.core.ServerChatFormat.AutoGgSettings;
 import dev.chatfilter.chattag.core.Settings;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.MultiLineEditBox;
 import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.Screen;
@@ -43,6 +45,8 @@ final class SettingsScreen extends Screen {
     private static final int ROW_TOP = 76;
     private static final int ROW_HEIGHT = 16;
     private static final int ROW_STEP = 18;
+    private static final int AUTO_GG_SAMPLE_LIMIT = 4096;
+    private static final int SERVER_POSITION_WIDTH = 60;
     private final Screen parent;
     private final ClientConfigStore store;
     private final List<RuleDraft> rules = new ArrayList<>();
@@ -54,6 +58,7 @@ final class SettingsScreen extends Screen {
     private int ruleIndex;
     private int tagIndex;
     private int serverIndex;
+    private boolean autoGgOpen;
     private int left;
     private int formWidth;
     private int rowsPerPage;
@@ -215,8 +220,53 @@ final class SettingsScreen extends Screen {
         current.active = ServerChatTags.currentAddress(minecraft) != null;
         if (servers.isEmpty()) return;
         ServerDraft f = servers.get(serverIndex);
+        Button autoGg = button(autoGgOpen ? "auto_gg_back" : "auto_gg", left + SERVER_POSITION_WIDTH + GAP, 55,
+                formWidth - currentWidth - SERVER_POSITION_WIDTH - 2 * GAP, () -> {
+                    autoGgOpen = !autoGgOpen;
+                    status = null;
+                    rebuildWidgets();
+                });
+        autoGg.setTooltip(Tooltip.create(tr("help.auto_gg")));
+        if (autoGgOpen) {
+            initAutoGg(f);
+            return;
+        }
         field("server_address", 77, f.address, ServerChatFormat.MAX_ADDRESS, value -> f.address = value);
         field("self_display_name", 97, f.displayName, ServerChatFormat.MAX_ALIAS, value -> f.displayName = value);
+    }
+
+    private int autoGgChoicesY() { return Math.min(226, height - 68); }
+
+    private void initAutoGg(ServerDraft draft) {
+        addRenderableWidget(Button.builder(tr(draft.autoGgEnabled ? "button.auto_gg_on" : "button.auto_gg_off"), toggle -> {
+            draft.autoGgEnabled = !draft.autoGgEnabled;
+            toggle.setMessage(tr(draft.autoGgEnabled ? "button.auto_gg_on" : "button.auto_gg_off"));
+            status = null;
+        }).bounds(left + formWidth / 2, 77, formWidth - formWidth / 2, CONTROL_HEIGHT).build());
+        field("auto_gg_delay", 99, draft.autoGgDelay, 16, value -> draft.autoGgDelay = value);
+        int choicesY = autoGgChoicesY();
+        var sample = new MultiLineEditBox(font, left, 121, formWidth, choicesY - 124,
+                tr("auto_gg_paste"), tr("auto_gg_sample"));
+        sample.setCharacterLimit(AUTO_GG_SAMPLE_LIMIT);
+        sample.setValue(draft.autoGgSample);
+        sample.setTooltip(Tooltip.create(tr("help.auto_gg_sample", AutoGgSettings.MAX_TRIGGER_LENGTH)));
+        addRenderableWidget(sample);
+
+        int half = (formWidth - GAP) / 2;
+        Button prev = button("auto_gg_prev", left, choicesY, half, () -> chooseAutoGgLine(draft, -1));
+        Button next = button("auto_gg_next", left + half + GAP, choicesY, half, () -> chooseAutoGgLine(draft, 1));
+        Runnable refresh = () -> prev.active = next.active = draft.autoGgCandidates.size() > 1;
+        sample.setValueListener(value -> {
+            draft.updateAutoGgSample(value);
+            refresh.run();
+            status = null;
+        });
+        refresh.run();
+    }
+
+    private void chooseAutoGgLine(ServerDraft draft, int direction) {
+        draft.chooseAutoGgLine(direction);
+        status = null;
     }
 
     private void useCurrentServer() {
@@ -264,6 +314,15 @@ final class SettingsScreen extends Screen {
     // Inert compatibility for the exact-preserved independent diagnostics' return path.
     // No candidate widgets, polling, parsing, save gate or observation cache is created here.
     private void updateMatchWidgets() {}
+
+    private void renderAutoGg(GuiGraphics g, ServerDraft draft) {
+        Component address = draft.address.isEmpty() ? tr("field.server_address") : Component.literal(draft.address);
+        drawLine(g, address, left, 82, formWidth / 2 - GAP, 0xe0e0e0);
+        int selected = draft.autoGgCandidates.indexOf(draft.autoGgTrigger);
+        Component selection = selected < 0 ? tr("auto_gg_unselected")
+                : tr("auto_gg_selection", selected + 1, draft.autoGgCandidates.size(), draft.autoGgTrigger);
+        drawLine(g, selection, left, autoGgChoicesY() + 22, formWidth, 0xe0e0e0);
+    }
 
     private void renderInspection(GuiGraphics g) {
         var view = ChatPresenter.inspectionSnapshot();
@@ -396,6 +455,7 @@ final class SettingsScreen extends Screen {
     }
 
     private void page(Page next) {
+        autoGgOpen = false;
         page = next;
         status = null;
         rebuildWidgets();
@@ -427,6 +487,7 @@ final class SettingsScreen extends Screen {
     private void delete() {
         if (page == Page.SERVERS) {
             servers.remove(serverIndex);
+            if (servers.isEmpty()) autoGgOpen = false;
             select(Math.min(serverIndex, Math.max(0, servers.size() - 1)));
         } else if (page == Page.TAGS) {
             tags.remove(tagIndex);
@@ -565,9 +626,18 @@ final class SettingsScreen extends Screen {
                 showServerError(i, "invalid_self_display_name");
                 return;
             }
+            int delay = draft.autoGgDelaySeconds();
+            if (delay < 0) {
+                showServerError(i, "invalid_auto_gg_delay");
+                return;
+            }
+            if (draft.autoGgEnabled && draft.autoGgTrigger.isEmpty()) {
+                showServerError(i, "invalid_auto_gg_trigger");
+                return;
+            }
             ServerChatFormat format;
             try {
-                format = servers.get(i).value();
+                format = draft.value(new AutoGgSettings(draft.autoGgEnabled, draft.autoGgTrigger, delay));
             } catch (IllegalArgumentException e) {
                 showServerError(i, "invalid_server");
                 return;
@@ -605,6 +675,7 @@ final class SettingsScreen extends Screen {
 
     private void showServerError(int i, String key) {
         page = Page.SERVERS;
+        autoGgOpen = key.startsWith("invalid_auto_gg_");
         select(i);
         error(key);
     }
@@ -628,8 +699,9 @@ final class SettingsScreen extends Screen {
         center(g, heading, left + headingWidth / 2, 4, headingWidth, heading == title ? 0xffffff : 0xff8080);
         if (page == Page.SERVERS) {
             Component step = servers.isEmpty() ? tr("empty_list") : tr("position", serverIndex + 1, servers.size());
-            drawLine(g, step, left + 2, 60, formWidth / 2 - GAP, 0xa0a0a0);
-            renderInspection(g);
+            drawLine(g, step, left + 2, 60, servers.isEmpty() ? formWidth / 2 - GAP : SERVER_POSITION_WIDTH - 2, 0xa0a0a0);
+            if (autoGgOpen && !servers.isEmpty()) renderAutoGg(g, servers.get(serverIndex));
+            else renderInspection(g);
         } else if (page == Page.TAGS) {
             Component step = tags.isEmpty() ? tr("empty_list") : tr("position", tagIndex + 1, tags.size());
             drawLine(g, step, left + 2, 61, formWidth / 2 - GAP, 0xa0a0a0);
@@ -940,6 +1012,11 @@ final class SettingsScreen extends Screen {
         final ServerChatFormat original;
         String displayName;
         boolean enableCompatibility;
+        boolean autoGgEnabled;
+        String autoGgDelay = Integer.toString(AutoGgSettings.DEFAULTS.delaySeconds());
+        String autoGgSample = "";
+        String autoGgTrigger = "";
+        List<String> autoGgCandidates = List.of();
 
         ServerDraft(String address) {
             original = null;
@@ -951,15 +1028,43 @@ final class SettingsScreen extends Screen {
             original = f;
             address = f.address();
             displayName = f.selfDisplayName() == null ? "" : f.selfDisplayName();
+            autoGgEnabled = f.autoGg().enabled();
+            autoGgDelay = Integer.toString(f.autoGg().delaySeconds());
+            updateAutoGgSample(f.autoGg().triggerLine());
         }
 
-        ServerChatFormat value() {
+        void updateAutoGgSample(String sample) {
+            autoGgSample = sample;
+            // A paste at the widget cap can end mid-line: keep only definitely complete earlier lines.
+            String complete = sample.length() < AUTO_GG_SAMPLE_LIMIT ? sample : sample.substring(0, sample.lastIndexOf('\n') + 1);
+            autoGgCandidates = complete.lines().filter(AutoGgSettings::validTriggerLine).map(String::strip).distinct().toList();
+            if (!autoGgCandidates.contains(autoGgTrigger))
+                autoGgTrigger = autoGgCandidates.size() == 1 ? autoGgCandidates.getFirst() : "";
+        }
+
+        void chooseAutoGgLine(int direction) {
+            if (autoGgCandidates.isEmpty()) return;
+            int index = autoGgCandidates.indexOf(autoGgTrigger);
+            int next = index < 0 && direction < 0 ? -1 : index + direction;
+            autoGgTrigger = autoGgCandidates.get(Math.floorMod(next, autoGgCandidates.size()));
+        }
+
+        int autoGgDelaySeconds() {
+            String text = autoGgDelay.strip();
+            if (!text.matches("[0-9]{1,2}")) return -1;
+            int delay = Integer.parseInt(text);
+            return delay <= AutoGgSettings.MAX_DELAY ? delay : -1;
+        }
+
+        ServerChatFormat value(AutoGgSettings autoGg) {
             if (original == null)
-                return new ServerChatFormat(address, "{name}: {message}", "", "", "", null, false, true, "", displayName);
-            if (!enableCompatibility && address.equals(original.address())
-                    && displayName.equals(original.selfDisplayName() == null ? "" : original.selfDisplayName())) return original;
+                return new ServerChatFormat(address, "{name}: {message}", "", "", "", null, false, true, "", displayName, autoGg);
+            boolean unchanged = !enableCompatibility && address.equals(original.address())
+                    && displayName.equals(original.selfDisplayName() == null ? "" : original.selfDisplayName());
+            if (unchanged && autoGg.equals(original.autoGg())) return original;
             return new ServerChatFormat(address, original.template(), original.alias(), original.searchName(), original.matchedName(),
-                    original.matchOwner(), original.looseSelfAuthor(), original.autoLayout(), original.autoLoginName(), displayName);
+                    original.matchOwner(), original.looseSelfAuthor(), original.autoLayout(), original.autoLoginName(),
+                    unchanged ? original.selfDisplayName() : displayName, autoGg);
         }
     }
 
